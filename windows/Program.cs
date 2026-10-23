@@ -181,6 +181,24 @@ namespace PhoneTouchBridge
                 new Contact(3, 0.5f, 0.5f, 0.5f), new Contact(4, 0.2f, 0.5f, 0.5f)), m);
             Assert(beside.Type == FrameType.Down && beside.Contacts.Length == 1 && beside.Contacts[0].Id == 4,
                 "touch beside the band passes");
+            // Drags that cross the band keep the formula of the side they started on.
+            PhoneAreaFilter dragFilter = new PhoneAreaFilter();
+            TouchFrame left = dragFilter.Process(TouchFrame.Create(FrameType.Down, 5,
+                new Contact(5, 0.3f, 0.5f, 0.5f)), m);
+            AssertPoint(m.MapJoined(left.Contacts[0].X, 0.5f), 475, 450, "left start");
+            TouchFrame across = dragFilter.Process(TouchFrame.Create(FrameType.Move, 255,
+                new Contact(5, 0.5f, 0.5f, 0.5f)), m);
+            AssertPoint(m.MapJoined(across.Contacts[0].X, 0.5f), 724, 450, "left finger keeps moving inside the band");
+            across = dragFilter.Process(TouchFrame.Create(FrameType.Move, 255,
+                new Contact(5, 0.7f, 0.5f, 0.5f)), m);
+            AssertPoint(m.MapJoined(across.Contacts[0].X, 0.5f), 974, 450, "left finger continues past the band");
+            TouchFrame right = dragFilter.Process(TouchFrame.Create(FrameType.Down, 6,
+                new Contact(5, 0.7f, 0.5f, 0.5f), new Contact(6, 0.7f, 0.5f, 0.5f)), m);
+            AssertPoint(m.MapJoined(right.Contacts[1].X, 0.5f), 724, 450, "right start");
+            right = dragFilter.Process(TouchFrame.Create(FrameType.Move, 255,
+                new Contact(5, 0.7f, 0.5f, 0.5f), new Contact(6, 0.5f, 0.5f, 0.5f)), m);
+            AssertPoint(m.MapJoined(right.Contacts[1].X, 0.5f), 475, 450, "right finger moves left inside the band");
+
             // Joined surface is 80% as wide: 2.5 * 0.8 = 2.0 matches the window, so nothing is cropped.
             band.Mode = AspectMode.CropPhone;
             band.PhoneAspect = 2.5;

@@ -128,6 +128,12 @@ namespace PhoneTouchBridge
         }
     }
 
+    internal struct LiveTouch
+    {
+        public Contact Contact;
+        public bool Ignored;
+    }
+
     internal enum BridgeState
     {
         WaitingForPhone,
@@ -147,12 +153,12 @@ namespace PhoneTouchBridge
         private volatile bool running = true;
         private volatile BridgeState state = BridgeState.WaitingForPhone;
         private volatile string lastError = "";
-        private volatile Contact[] liveContacts = new Contact[0];
+        private volatile LiveTouch[] liveContacts = new LiveTouch[0];
         private double sentBandStart = -1;
         private double sentBandEnd = -1;
         private TcpClient client;
 
-        public Contact[] LiveContacts { get { return liveContacts; } }
+        public LiveTouch[] LiveContacts { get { return liveContacts; } }
 
         public BridgeWorker(int port, TargetSelection selection, Func<MappingSettings> settings)
         {
@@ -219,7 +225,6 @@ namespace PhoneTouchBridge
                                     Console.WriteLine("Phone connected.");
                                 }
                                 SendBandIfChanged(stream);
-                                UpdateLiveContacts(frame);
                                 Process(frame, injector, filter, mapper);
                             }
                         }
@@ -252,23 +257,28 @@ namespace PhoneTouchBridge
             Protocol.WriteConfig(stream, start, end, end > start);
         }
 
-        // Raw phone positions of the fingers currently down, for the preview.
-        private void UpdateLiveContacts(TouchFrame frame)
+        // Raw phone positions of the fingers currently down, for the preview, with the filter's
+        // verdict (null filter: nothing is being sent).
+        private void UpdateLiveContacts(TouchFrame frame, PhoneAreaFilter filter)
         {
             if (frame.Type == FrameType.Cancel)
             {
-                liveContacts = new Contact[0];
+                liveContacts = new LiveTouch[0];
                 return;
             }
-            List<Contact> down = new List<Contact>(frame.Contacts.Length);
+            List<LiveTouch> down = new List<LiveTouch>(frame.Contacts.Length);
             for (int i = 0; i < frame.Contacts.Length; i++)
-                if (!(frame.Type == FrameType.Up && frame.Contacts[i].Id == frame.ChangedId)) down.Add(frame.Contacts[i]);
+            {
+                Contact c = frame.Contacts[i];
+                if (frame.Type == FrameType.Up && c.Id == frame.ChangedId) continue;
+                down.Add(new LiveTouch { Contact = c, Ignored = filter == null || filter.IsIgnored(c.Id) });
+            }
             liveContacts = down.ToArray();
         }
 
         private void Disconnected(TouchInjector injector, PhoneAreaFilter filter, string message)
         {
-            liveContacts = new Contact[0];
+            liveContacts = new LiveTouch[0];
             injector.CancelAll();
             filter.Reset();
             state = BridgeState.WaitingForPhone;
@@ -280,12 +290,15 @@ namespace PhoneTouchBridge
             MapResult map = mapper.Compute(selection.Resolve(), settings());
             if (map == null)
             {
+                UpdateLiveContacts(frame, null);
                 injector.CancelAll();
                 filter.Reset();
                 state = BridgeState.NoTarget;
                 return;
             }
-            frame = filter.Process(frame, map);
+            TouchFrame raw = frame;
+            frame = filter.Process(raw, map);
+            UpdateLiveContacts(raw, filter);
             if (Native.GetForegroundWindow() != map.TopLevel)
             {
                 injector.CancelAll();

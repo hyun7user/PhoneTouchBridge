@@ -109,7 +109,7 @@ namespace PhoneTouchBridge
                 ActiveContact value;
                 if (active.TryGetValue(contact.Id, out value))
                 {
-                    value.Point = map.Map(contact.X, contact.Y);
+                    value.Point = map.MapJoined(contact.X, contact.Y);
                     value.Pressure = contact.Pressure;
                     value.HasPoint = true;
                 }

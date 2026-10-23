@@ -83,6 +83,15 @@ namespace PhoneTouchBridge
             return BandStart / (1 - width);
         }
 
+        // Raw phone x -> joined x using the formula of the side the finger started on, so a drag
+        // that crosses the band keeps moving instead of stopping at the band edge.
+        public double JoinFromSide(double x, bool startedRight)
+        {
+            double width = BandEnd - BandStart;
+            if (width <= 0) return x;
+            return startedRight ? (x - width) / (1 - width) : x / (1 - width);
+        }
+
         // Where the two joined phone parts meet, as a screen x (for the overlay).
         public int SeamScreenX
         {
@@ -93,12 +102,18 @@ namespace PhoneTouchBridge
             }
         }
 
-        // Normalized phone coordinate (already inside the used phone area) -> screen pixel.
+        // Raw normalized phone coordinate -> screen pixel.
         public Native.POINT Map(float x, float y)
         {
-            if (Single.IsNaN(x) || Single.IsInfinity(x) || Single.IsNaN(y) || Single.IsInfinity(y))
+            return MapJoined(RemoveBand(x), y);
+        }
+
+        // Phone coordinate with the band already removed (PhoneAreaFilter output) -> screen pixel.
+        public Native.POINT MapJoined(double x, float y)
+        {
+            if (Double.IsNaN(x) || Double.IsInfinity(x) || Single.IsNaN(y) || Single.IsInfinity(y))
                 throw new System.IO.InvalidDataException("Contact coordinate is not finite.");
-            double nx = Clamp01((RemoveBand(x) - PhoneX) / PhoneW);
+            double nx = Clamp01((x - PhoneX) / PhoneW);
             double ny = Clamp01((y - PhoneY) / PhoneH);
             int width = Target.Right - Target.Left;
             int height = Target.Bottom - Target.Top;
@@ -260,17 +275,24 @@ namespace PhoneTouchBridge
         }
     }
 
-    // Drops pointers that start outside the used phone area (CropPhone mode) and keeps the
-    // DOWN/UP sequence consistent for the remaining pointers.
+    // Drops pointers that start outside the used phone area (in the band, or outside the
+    // CropPhone area), converts the rest to joined coordinates and keeps the DOWN/UP sequence
+    // consistent. Each pointer keeps the formula of the band side it started on.
     internal sealed class PhoneAreaFilter
     {
         private readonly HashSet<byte> ignored = new HashSet<byte>();
-        private readonly HashSet<byte> decided = new HashSet<byte>();
+        // Pointers seen so far -> started right of the band.
+        private readonly Dictionary<byte, bool> startedRight = new Dictionary<byte, bool>();
 
         public void Reset()
         {
             ignored.Clear();
-            decided.Clear();
+            startedRight.Clear();
+        }
+
+        public bool IsIgnored(byte id)
+        {
+            return ignored.Contains(id);
         }
 
         public TouchFrame Process(TouchFrame frame, MapResult map)
@@ -281,43 +303,43 @@ namespace PhoneTouchBridge
                 return frame;
             }
 
-            // Decide once per pointer, when it is first seen, whether it is used.
+            List<Contact> kept = new List<Contact>(frame.Contacts.Length);
             for (int i = 0; i < frame.Contacts.Length; i++)
             {
                 Contact contact = frame.Contacts[i];
-                if (decided.Add(contact.Id) && !map.IsInsidePhoneArea(contact.X, contact.Y))
-                    ignored.Add(contact.Id);
-            }
-
-            TouchFrame result = frame;
-            if (ignored.Count > 0)
-            {
-                List<Contact> kept = new List<Contact>(frame.Contacts.Length);
-                for (int i = 0; i < frame.Contacts.Length; i++)
-                    if (!ignored.Contains(frame.Contacts[i].Id)) kept.Add(frame.Contacts[i]);
-                byte type = frame.Type;
-                byte changed = frame.ChangedId;
-                if ((type == FrameType.Down || type == FrameType.Up) && ignored.Contains(changed))
+                bool right;
+                if (!startedRight.TryGetValue(contact.Id, out right))
                 {
-                    type = FrameType.Move;
-                    changed = 255;
+                    // Decide once per pointer, when it is first seen.
+                    right = map.HasBand && contact.X >= map.BandEnd;
+                    startedRight[contact.Id] = right;
+                    if (!map.IsInsidePhoneArea(contact.X, contact.Y)) ignored.Add(contact.Id);
                 }
-                result = new TouchFrame
-                {
-                    Type = type,
-                    ChangedId = changed,
-                    Sequence = frame.Sequence,
-                    EventTimeNanos = frame.EventTimeNanos,
-                    Contacts = kept.ToArray()
-                };
+                if (ignored.Contains(contact.Id)) continue;
+                contact.X = (float)map.JoinFromSide(contact.X, right);
+                kept.Add(contact);
             }
 
+            byte type = frame.Type;
+            byte changed = frame.ChangedId;
+            if ((type == FrameType.Down || type == FrameType.Up) && ignored.Contains(changed))
+            {
+                type = FrameType.Move;
+                changed = 255;
+            }
             if (frame.Type == FrameType.Up)
             {
                 ignored.Remove(frame.ChangedId);
-                decided.Remove(frame.ChangedId);
+                startedRight.Remove(frame.ChangedId);
             }
-            return result;
+            return new TouchFrame
+            {
+                Type = type,
+                ChangedId = changed,
+                Sequence = frame.Sequence,
+                EventTimeNanos = frame.EventTimeNanos,
+                Contacts = kept.ToArray()
+            };
         }
     }
 }

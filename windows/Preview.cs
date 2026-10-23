@@ -13,7 +13,7 @@ namespace PhoneTouchBridge
     {
         private MapResult map;
         private Bitmap capture;
-        private Contact[] contacts = new Contact[0];
+        private LiveTouch[] contacts = new LiveTouch[0];
         private double bandStart;
         private double bandEnd;
         private bool bandEnabled;
@@ -32,12 +32,12 @@ namespace PhoneTouchBridge
             Cursor = Cursors.SizeWE;
         }
 
-        public void SetState(MapResult newMap, MappingSettings settings, Contact[] live)
+        public void SetState(MapResult newMap, MappingSettings settings, LiveTouch[] live)
         {
             map = newMap;
             bandEnabled = settings.BandEnabled;
             AreaLayout.GetBand(settings, out bandStart, out bandEnd);
-            contacts = live ?? new Contact[0];
+            contacts = live ?? new LiveTouch[0];
             Invalidate();
         }
 
@@ -163,10 +163,10 @@ namespace PhoneTouchBridge
             }
 
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            foreach (Contact c in contacts)
+            foreach (LiveTouch touch in contacts)
             {
-                bool used = map == null ? !(c.X > bandStart && c.X < bandEnd) : map.IsInsidePhoneArea(c.X, c.Y);
-                using (Pen pen = new Pen(used ? Color.FromArgb(0, 229, 255) : Color.FromArgb(255, 80, 80), 2f))
+                Contact c = touch.Contact;
+                using (Pen pen = new Pen(touch.Ignored ? Color.FromArgb(255, 80, 80) : Color.FromArgb(0, 229, 255), 2f))
                     g.DrawEllipse(pen, c.X * (w - 1) - 8, c.Y * (h - 1) - 8, 16, 16);
             }
             g.SmoothingMode = SmoothingMode.None;
