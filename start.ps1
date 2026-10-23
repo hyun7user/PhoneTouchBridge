@@ -53,7 +53,7 @@ function Get-UsbDevices {
 }
 
 function Connect-WirelessPhone {
-    $usbDevices = Get-UsbDevices
+    $usbDevices = @(Get-UsbDevices)
     if ($Serial -and $Serial -notmatch ':') {
         if ($usbDevices -notcontains $Serial) { throw "USB device $Serial is not connected or authorized." }
         $usbDevices = @($Serial)
@@ -113,7 +113,7 @@ try {
     } elseif ($Serial) {
         $phone = $Serial
     } else {
-        $usbDevices = Get-UsbDevices
+        $usbDevices = @(Get-UsbDevices)
         if ($usbDevices.Count -ne 1) {
             throw "Connect and authorize exactly one phone by USB (USB debugging on), or pass -Serial. Found: $($usbDevices -join ', ')"
         }
