@@ -88,7 +88,10 @@ namespace PhoneTouchBridge
         private readonly OverlayForm overlay = new OverlayForm();
         private readonly Timer uiTimer = new Timer();
         private readonly BridgeWorker worker;
-        private readonly double detectedAspect;
+        // Phone screen ratio read over adb; 20:9 until the phone reports it.
+        private double detectedAspect = 20.0 / 9.0;
+        private readonly ConnectionManager connection;
+        private readonly LogWriter log;
         private readonly StoredSettings stored;
         private volatile MappingSettings current;
 
@@ -108,17 +111,30 @@ namespace PhoneTouchBridge
         private readonly CheckBox showOverlay = new CheckBox();
         private readonly Button resetButton = new Button();
         private readonly Label status = new Label();
+        private readonly RadioButton usbMode = new RadioButton();
+        private readonly RadioButton wirelessMode = new RadioButton();
+        private readonly Button reconnectButton = new Button();
+        private readonly Label phoneStatus = new Label();
+        private readonly TextBox logBox = new TextBox();
 
         private bool loading;
         private DateTime pickUntilUtc = DateTime.MinValue;
 
-        public MainForm(int port, double detectedAspect)
+        public MainForm(int port, LogWriter log)
         {
-            this.detectedAspect = detectedAspect > 0 ? detectedAspect : 20.0 / 9.0;
+            this.log = log;
             stored = SettingsStore.Load();
             current = stored.Mapping.Clone();
             selection.Restore(stored.TargetProcess, stored.TargetTitle);
             worker = new BridgeWorker(port, selection, delegate { return current; });
+            connection = new ConnectionManager(port, stored, AskDownloadAdb);
+            connection.AspectDetected += delegate(double aspect)
+            {
+                BeginInvoke((Action)delegate { OnAspectDetected(aspect); });
+            };
+            connection.SettingsChanged += delegate { BeginInvoke((Action)SaveSettings); };
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch (ArgumentException) { }
 
             // Sizes below are written for 96 DPI and scaled to the monitor DPI on load.
             SuspendLayout();
@@ -146,6 +162,7 @@ namespace PhoneTouchBridge
             base.OnShown(e);
             RefreshWindowList();
             worker.Start();
+            connection.Start(stored.Mode);
             uiTimer.Start();
         }
 
@@ -154,8 +171,40 @@ namespace PhoneTouchBridge
             uiTimer.Stop();
             SaveSettings();
             worker.Stop();
+            connection.Shutdown();
             overlay.Close();
             base.OnFormClosing(e);
+        }
+
+        // Called on the connection thread; the dialog itself runs on the UI thread.
+        private bool AskDownloadAdb()
+        {
+            bool answer = false;
+            Invoke((Action)delegate
+            {
+                answer = MessageBox.Show(this,
+                    "폰 연결에 필요한 adb(Android platform-tools)가 이 PC에 없습니다.\n\n"
+                    + "구글 공식 주소에서 내려받을까요? (약 7MB)\n" + Adb.PlatformToolsUrl,
+                    "adb 내려받기", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+            });
+            return answer;
+        }
+
+        private void OnAspectDetected(double aspect)
+        {
+            detectedAspect = aspect;
+            phoneAspectAuto.Text = "자동 (폰에서 읽은 값 " + aspect.ToString("0.000") + ")";
+            if (phoneAspectAuto.Checked) ApplyFromControls();
+        }
+
+        private void OnConnectionModeChanged()
+        {
+            if (loading) return;
+            ConnectionMode mode = wirelessMode.Checked ? ConnectionMode.Wireless : ConnectionMode.Usb;
+            if (mode == connection.Mode) return;
+            stored.Mode = mode;
+            SaveSettings();
+            connection.Start(mode);
         }
 
         private void BuildLayout()
@@ -166,6 +215,33 @@ namespace PhoneTouchBridge
             root.ColumnCount = 1;
             root.Padding = new Padding(10);
             root.Dock = DockStyle.Fill;
+
+            GroupBox phoneGroup = Group("폰 연결");
+            FlowLayoutPanel phoneColumn = new FlowLayoutPanel();
+            phoneColumn.FlowDirection = FlowDirection.TopDown;
+            phoneColumn.AutoSize = true;
+            phoneColumn.Dock = DockStyle.Fill;
+            phoneColumn.WrapContents = false;
+            FlowLayoutPanel modeRow = Row();
+            usbMode.Text = "USB (권장, 지연 적음)";
+            usbMode.AutoSize = true;
+            usbMode.CheckedChanged += delegate { if (usbMode.Checked) OnConnectionModeChanged(); };
+            modeRow.Controls.Add(usbMode);
+            wirelessMode.Text = "무선 (Wi-Fi, 처음 한 번은 USB 필요)";
+            wirelessMode.AutoSize = true;
+            wirelessMode.CheckedChanged += delegate { if (wirelessMode.Checked) OnConnectionModeChanged(); };
+            modeRow.Controls.Add(wirelessMode);
+            reconnectButton.Text = "다시 연결";
+            reconnectButton.AutoSize = true;
+            reconnectButton.Click += delegate { connection.Start(connection.Mode); };
+            modeRow.Controls.Add(reconnectButton);
+            phoneColumn.Controls.Add(modeRow);
+            phoneStatus.AutoSize = true;
+            phoneStatus.MaximumSize = new Size(600, 0);
+            phoneStatus.Margin = new Padding(3, 2, 3, 3);
+            phoneColumn.Controls.Add(phoneStatus);
+            phoneGroup.Controls.Add(phoneColumn);
+            root.Controls.Add(phoneGroup);
 
             FlowLayoutPanel targetRow = Row();
             targetRow.Controls.Add(Caption("대상 창"));
@@ -240,6 +316,15 @@ namespace PhoneTouchBridge
             status.Margin = new Padding(3, 8, 3, 3);
             root.Controls.Add(status);
 
+            logBox.Multiline = true;
+            logBox.ReadOnly = true;
+            logBox.ScrollBars = ScrollBars.Vertical;
+            logBox.WordWrap = true;
+            logBox.Size = new Size(620, 90);
+            logBox.Font = new Font("Consolas", 8.25f);
+            logBox.Margin = new Padding(3, 6, 3, 3);
+            root.Controls.Add(logBox);
+
             Controls.Add(root);
         }
 
@@ -308,6 +393,8 @@ namespace PhoneTouchBridge
             phoneAspectAuto.Checked = auto;
             phoneAspect.Value = ToDecimal(auto ? detectedAspect : stored.PhoneAspectOverride, phoneAspect);
             showOverlay.Checked = stored.ShowOverlay;
+            usbMode.Checked = stored.Mode == ConnectionMode.Usb;
+            wirelessMode.Checked = stored.Mode == ConnectionMode.Wireless;
             loading = false;
         }
 
@@ -413,9 +500,26 @@ namespace PhoneTouchBridge
                 lines.Add("선택할 창을 클릭하세요… (" + Math.Ceiling((pickUntilUtc - DateTime.UtcNow).TotalSeconds) + "초)");
 
             BridgeState state = worker.State;
-            lines.Add(state == BridgeState.WaitingForPhone
-                ? "폰: 폰 앱 연결 대기 중 (포트 " + worker.Port + ")"
-                : "폰: 연결됨");
+            string phoneText = connection.Status;
+            if (connection.PhoneSerial != null)
+                phoneText += state == BridgeState.WaitingForPhone ? " · 폰 앱 응답 대기 중" : " · 폰 앱 연결됨";
+            if (phoneStatus.Text != phoneText) phoneStatus.Text = phoneText;
+
+            string logLine;
+            bool appended = false;
+            while (log != null && log.TryTake(out logLine))
+            {
+                logBox.AppendText((logBox.TextLength > 0 ? Environment.NewLine : "") + logLine);
+                appended = true;
+            }
+            if (appended && logBox.Lines.Length > 300)
+            {
+                string[] keep = new string[200];
+                Array.Copy(logBox.Lines, logBox.Lines.Length - 200, keep, 0, 200);
+                logBox.Lines = keep;
+                logBox.SelectionStart = logBox.TextLength;
+                logBox.ScrollToCaret();
+            }
 
             if (map == null)
             {

@@ -12,42 +12,45 @@ namespace PhoneTouchBridge
     {
         public const int DefaultPort = 27184;
 
+        private const string Title = "Phone Touch Bridge";
+
         [STAThread]
         public static int Main(string[] args)
         {
-            Console.OutputEncoding = Encoding.UTF8;
             Native.EnablePerMonitorDpiAwareness();
+            // GUI app without a console: --selftest output only shows when stdout is redirected.
+            if (args.Length == 1 && args[0] == "--selftest")
+            {
+                try
+                {
+                    SelfTest.Run();
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("ERROR: " + ex.Message);
+                    return 1;
+                }
+            }
+
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
             int port = DefaultPort;
-            double phoneAspect = 0;
             try
             {
                 for (int i = 0; i < args.Length; i++)
                 {
-                    string arg = args[i];
-                    if (arg == "--selftest")
-                    {
-                        SelfTest.Run();
-                        return 0;
-                    }
-                    if (arg == "--port" && i + 1 < args.Length)
+                    if (args[i] == "--port" && i + 1 < args.Length)
                         port = Int32.Parse(args[++i], CultureInfo.InvariantCulture);
-                    else if (arg == "--phone-aspect" && i + 1 < args.Length)
-                        phoneAspect = Double.Parse(args[++i], CultureInfo.InvariantCulture);
-                    else if (arg == "--help" || arg == "-h")
-                    {
-                        Console.WriteLine("PhoneTouchBridge.exe [--port N] [--phone-aspect W/H] | --selftest");
-                        return 0;
-                    }
                     else
-                        throw new ArgumentException("Unknown or incomplete option: " + arg);
+                        throw new ArgumentException("Unknown or incomplete option: " + args[i]
+                            + "\n\nUsage: PhoneTouchBridge.exe [--port N] | --selftest");
                 }
                 if (port < 1 || port > 65535) throw new ArgumentOutOfRangeException("port");
-                if (phoneAspect < 0 || phoneAspect > 10) phoneAspect = 0;
-                if (phoneAspect > 0 && phoneAspect < 1) phoneAspect = 1 / phoneAspect;
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine("ERROR: " + ex.Message);
+                MessageBox.Show(ex.Message, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
 
@@ -57,14 +60,33 @@ namespace PhoneTouchBridge
             {
                 if (!ownsMutex)
                 {
-                    Console.Error.WriteLine("ERROR: Another touch bridge is already running. Close it first.");
+                    MessageBox.Show("다른 터치 브리지가 이미 실행 중입니다. 먼저 종료해 주세요.", Title,
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return 1;
                 }
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new MainForm(port, phoneAspect));
+                LogWriter log = new LogWriter();
+                Console.SetOut(log);
+                Console.SetError(log);
+                Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e)
+                {
+                    ReportCrash(e.Exception);
+                };
+                AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+                {
+                    ReportCrash(e.ExceptionObject as Exception);
+                };
+                Console.WriteLine(Title + " started. Log: " + LogWriter.FilePath);
+                Application.Run(new MainForm(port, log));
                 return 0;
             }
+        }
+
+        private static void ReportCrash(Exception ex)
+        {
+            string text = ex == null ? "Unknown error" : ex.ToString();
+            Console.WriteLine("CRASH: " + text);
+            MessageBox.Show("예기치 못한 오류가 발생했습니다.\n\n" + (ex == null ? text : ex.Message)
+                + "\n\n자세한 내용: " + LogWriter.FilePath, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 

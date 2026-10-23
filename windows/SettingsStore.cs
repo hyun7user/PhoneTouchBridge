@@ -14,6 +14,11 @@ namespace PhoneTouchBridge
         public bool ShowOverlay = true;
         public string TargetProcess;
         public string TargetTitle;
+        public ConnectionMode Mode = ConnectionMode.Usb;
+        // Last Wi-Fi ADB address (ip:port) of the phone.
+        public string WirelessAddress;
+        // "serial:sha256" of the phone app last installed, to skip reinstalling on every start.
+        public string InstalledApk;
     }
 
     // Plain key=value file in %APPDATA%\PhoneTouchBridge; unknown or broken values fall back to defaults.
@@ -60,6 +65,9 @@ namespace PhoneTouchBridge
             string value;
             if (values.TryGetValue("targetProcess", out value) && value.Length > 0) result.TargetProcess = value;
             if (values.TryGetValue("targetTitle", out value) && value.Length > 0) result.TargetTitle = value;
+            result.Mode = GetDouble(values, "connection", 0) == 1 ? ConnectionMode.Wireless : ConnectionMode.Usb;
+            if (values.TryGetValue("wirelessAddress", out value) && value.Length > 0) result.WirelessAddress = value;
+            if (values.TryGetValue("installedApk", out value) && value.Length > 0) result.InstalledApk = value;
             return result;
         }
 
@@ -77,6 +85,9 @@ namespace PhoneTouchBridge
             Append(text, "showOverlay", settings.ShowOverlay ? "1" : "0");
             Append(text, "targetProcess", settings.TargetProcess ?? "");
             Append(text, "targetTitle", settings.TargetTitle ?? "");
+            Append(text, "connection", ((int)settings.Mode).ToString(Invariant));
+            Append(text, "wirelessAddress", settings.WirelessAddress ?? "");
+            Append(text, "installedApk", settings.InstalledApk ?? "");
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(FilePath));

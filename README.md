@@ -7,24 +7,24 @@
 - 설정 창에서 **대상 창 선택**, **터치 범위(여백)**, **화면 비율 방식** 조절
 - 에뮬레이터 창 안의 안드로이드 화면 영역을 자동으로 찾음 (창 모드의 제목줄·도구 막대 제외)
 - 루트 권한이나 에뮬레이터 수정이 필요 없음
+- **exe 파일 하나**로 동작: 폰 앱이 exe 안에 들어 있고, 명령창 없이 실행됩니다.
 
 ## 필요한 것
 
-- Windows 10/11 (64비트), .NET Framework 4.x (Windows에 기본 포함)
+- Windows 10/11 (64비트), .NET Framework 4.5 이상 (Windows에 기본 포함)
 - 안드로이드 8.0 이상 폰, USB 디버깅 켜기 ([개발자 옵션 → USB 디버깅](https://developer.android.com/studio/debug/dev-options))
-- adb: 없으면 처음 실행할 때 구글 공식 [platform-tools](https://developer.android.com/tools/releases/platform-tools)를 받을지 물어봅니다.
+- adb: 없으면 처음 실행할 때 구글 공식 [platform-tools](https://developer.android.com/tools/releases/platform-tools)를 `%LOCALAPPDATA%\PhoneTouchBridge`에 받을지 물어봅니다.
 
 ## 사용법
 
-1. 릴리스 zip을 풀거나 직접 빌드합니다(아래 "빌드").
-2. 폰을 USB로 연결하고 폰에 뜨는 USB 디버깅 허용 창을 승인합니다.
-3. `시작 (USB).cmd`를 더블 클릭합니다. 폰에 터치 앱이 설치·실행되고 PC에 설정 창이 뜹니다.
-4. 설정 창의 **대상 창**에서 에뮬레이터 창을 고릅니다. 목록에서 고르거나 **클릭해서 선택**을 누른 뒤 에뮬레이터 창을 클릭합니다.
-5. 에뮬레이터 창을 한 번 클릭해 맨 앞으로 가져온 뒤 폰을 터치합니다. 안전을 위해 대상 창이 맨 앞에 있을 때만 터치를 보냅니다.
+1. `PhoneTouchBridge.exe`를 실행합니다(릴리스에서 받거나 직접 빌드).
+2. 폰을 USB로 연결하고 폰에 뜨는 "USB 디버깅 허용"을 승인합니다. 폰 앱이 자동으로 설치·실행됩니다. 폰을 뺐다 다시 꽂아도 자동으로 다시 연결합니다.
+3. **대상 창**에서 에뮬레이터 창을 고릅니다. 목록에서 고르거나 **클릭해서 선택**을 누른 뒤 에뮬레이터 창을 클릭합니다.
+4. 에뮬레이터 창을 한 번 클릭해 맨 앞으로 가져온 뒤 폰을 터치합니다. 안전을 위해 대상 창이 맨 앞에 있을 때만 터치를 보냅니다.
 
-무선으로 쓰려면 `시작 (무선).cmd`를 실행합니다. 처음 한 번은 USB 연결이 필요하며, 이후에는 저장된 주소로 연결합니다. 폰과 PC는 같은 Wi-Fi에 있어야 합니다. 지연은 USB가 더 적고 안정적입니다.
+무선으로 쓰려면 **폰 연결**에서 "무선"을 고릅니다. 처음 한 번은 USB 연결이 필요하며, 이후에는 저장된 주소로 연결합니다. 폰과 PC는 같은 Wi-Fi에 있어야 합니다. 지연은 USB가 더 적고 안정적입니다.
 
-설정 창을 닫으면 종료됩니다. 설정은 `%APPDATA%\PhoneTouchBridge\settings.ini`에 저장되어 다음 실행 때 같은 창을 다시 찾습니다.
+창을 닫으면 종료됩니다. 설정은 `%APPDATA%\PhoneTouchBridge\settings.ini`에, 로그는 `%LOCALAPPDATA%\PhoneTouchBridge\log.txt`에 저장됩니다. 문제가 생기면 이 로그를 첨부해 주세요.
 
 ## 설정
 
@@ -44,21 +44,20 @@
 Windows 앱은 Windows에 포함된 C# 컴파일러로, 폰 앱은 JDK 17과 Android SDK(API 35)로 빌드합니다.
 
 ```powershell
-# Windows 앱만
-.\build.ps1 -SkipAndroid
-
-# 폰 앱까지 (JAVA_HOME, ANDROID_HOME 설정 필요)
+# 전체 (JAVA_HOME, ANDROID_HOME 설정 필요)
 .\build.ps1
+
+# 이미 빌드한 dist\PhoneTouchSurface.apk를 다시 쓰고 Windows 앱만
+.\build.ps1 -SkipAndroid
 ```
 
-결과물은 `dist\PhoneTouchBridge.exe`, `dist\PhoneTouchSurface.apk`입니다. 빌드할 때 `PhoneTouchBridge.exe --selftest`가 함께 실행됩니다.
+결과물은 `dist\PhoneTouchBridge.exe`이며, 폰 앱(`dist\PhoneTouchSurface.apk`)이 exe 안에 포함됩니다. 빌드할 때 `PhoneTouchBridge.exe --selftest`가 함께 실행됩니다. 아이콘은 `tools\make-icon.ps1`로 다시 만들 수 있습니다.
 
 ## 구조
 
 - `android/`: 폰 앱. 전체 화면 터치를 받아 `127.0.0.1:27183`으로 보냅니다.
-- `windows/`: PC 앱. adb 포워딩된 포트에서 터치를 받아 `InjectTouchInput`으로 주입합니다.
+- `windows/`: PC 앱. adb로 폰 앱 설치·실행·포트 포워딩을 하고, 받은 터치를 `InjectTouchInput`으로 주입합니다.
 - `docs/protocol.md`: 폰과 PC 사이 통신 형식(STP1)
-- `start.ps1`: adb 확인, 폰 앱 설치·실행, 포트 포워딩, PC 앱 실행
 
 ## 주의
 
