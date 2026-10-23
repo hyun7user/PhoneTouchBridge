@@ -11,7 +11,8 @@ namespace PhoneTouchBridge
         public MappingSettings Mapping = new MappingSettings();
         // 0 = use the ratio detected from the phone at launch.
         public double PhoneAspectOverride;
-        public bool ShowOverlay = true;
+        // Keep the outline visible all the time (for adjusting); otherwise it only flashes on connect/disconnect.
+        public bool ShowOverlay;
         public string TargetProcess;
         public string TargetTitle;
         public ConnectionMode Mode = ConnectionMode.Usb;
@@ -61,7 +62,7 @@ namespace PhoneTouchBridge
             int mode = (int)GetDouble(values, "aspectMode", 0);
             m.Mode = Enum.IsDefined(typeof(AspectMode), mode) ? (AspectMode)mode : AspectMode.Stretch;
             result.PhoneAspectOverride = GetDouble(values, "phoneAspect", 0);
-            result.ShowOverlay = GetBool(values, "showOverlay", true);
+            result.ShowOverlay = GetBool(values, "showOverlayAlways", false);
             string value;
             if (values.TryGetValue("targetProcess", out value) && value.Length > 0) result.TargetProcess = value;
             if (values.TryGetValue("targetTitle", out value) && value.Length > 0) result.TargetTitle = value;
@@ -82,7 +83,7 @@ namespace PhoneTouchBridge
             Append(text, "marginBottom", m.MarginBottom.ToString("0.###", Invariant));
             Append(text, "aspectMode", ((int)m.Mode).ToString(Invariant));
             Append(text, "phoneAspect", settings.PhoneAspectOverride.ToString("0.####", Invariant));
-            Append(text, "showOverlay", settings.ShowOverlay ? "1" : "0");
+            Append(text, "showOverlayAlways", settings.ShowOverlay ? "1" : "0");
             Append(text, "targetProcess", settings.TargetProcess ?? "");
             Append(text, "targetTitle", settings.TargetTitle ?? "");
             Append(text, "connection", ((int)settings.Mode).ToString(Invariant));

@@ -41,16 +41,21 @@ namespace PhoneTouchBridge
             }
         }
 
-        public void ShowArea(MapResult map)
+        public static readonly Color Connected = Color.FromArgb(0, 200, 83);
+        public static readonly Color Disconnected = Color.FromArgb(255, 61, 61);
+        private Color color = Connected;
+
+        public void ShowArea(MapResult map, Color outline)
         {
             if (map == null)
             {
                 if (Visible) Hide();
                 return;
             }
-            bool changed = !SameRect(baseRect, map.Base) || !SameRect(targetRect, map.Target);
+            bool changed = !SameRect(baseRect, map.Base) || !SameRect(targetRect, map.Target) || color != outline;
             baseRect = map.Base;
             targetRect = map.Target;
+            color = outline;
             Rectangle bounds = Rectangle.FromLTRB(baseRect.Left - Pad, baseRect.Top - Pad,
                 baseRect.Right + Pad, baseRect.Bottom + Pad);
             if (Bounds != bounds) Bounds = bounds;
@@ -68,7 +73,7 @@ namespace PhoneTouchBridge
                 e.Graphics.DrawRectangle(basePen, Pad - 1, Pad - 1,
                     baseRect.Right - baseRect.Left + 1, baseRect.Bottom - baseRect.Top + 1);
             }
-            using (Pen targetPen = new Pen(Color.FromArgb(0, 200, 83), 3f))
+            using (Pen targetPen = new Pen(color, 3f))
             {
                 e.Graphics.DrawRectangle(targetPen, targetRect.Left - ox - 1, targetRect.Top - oy - 1,
                     targetRect.Right - targetRect.Left + 1, targetRect.Bottom - targetRect.Top + 1);
@@ -119,6 +124,9 @@ namespace PhoneTouchBridge
 
         private bool loading;
         private DateTime pickUntilUtc = DateTime.MinValue;
+        private bool lastPhoneConnected;
+        private DateTime flashStartUtc = DateTime.MinValue;
+        private Color flashColor = OverlayForm.Connected;
 
         public MainForm(int port, LogWriter log)
         {
@@ -301,7 +309,7 @@ namespace PhoneTouchBridge
             root.Controls.Add(aspectGroup);
 
             FlowLayoutPanel bottomRow = Row();
-            showOverlay.Text = "터치 영역 테두리 표시";
+            showOverlay.Text = "터치 영역 계속 표시 (범위 조절할 때)";
             showOverlay.AutoSize = true;
             showOverlay.CheckedChanged += delegate { ApplyFromControls(); };
             bottomRow.Controls.Add(showOverlay);
@@ -437,7 +445,7 @@ namespace PhoneTouchBridge
             StoredSettings defaults = new StoredSettings();
             stored.Mapping = defaults.Mapping;
             stored.PhoneAspectOverride = 0;
-            stored.ShowOverlay = true;
+            stored.ShowOverlay = false;
             LoadIntoControls();
             ApplyFromControls();
         }
@@ -489,8 +497,28 @@ namespace PhoneTouchBridge
             }
 
             MapResult map = uiMapper.Compute(selection.Resolve(), current);
-            overlay.ShowArea(showOverlay.Checked ? map : null);
+            bool phoneConnected = worker.State != BridgeState.WaitingForPhone;
+            if (phoneConnected != lastPhoneConnected)
+            {
+                lastPhoneConnected = phoneConnected;
+                flashStartUtc = DateTime.UtcNow;
+                flashColor = phoneConnected ? OverlayForm.Connected : OverlayForm.Disconnected;
+            }
+            if (IsFlashOn())
+                overlay.ShowArea(map, flashColor);
+            else
+                overlay.ShowArea(showOverlay.Checked ? map : null,
+                    phoneConnected ? OverlayForm.Connected : OverlayForm.Disconnected);
             UpdateStatus(map);
+        }
+
+        // Two blinks after a connect/disconnect: on 0-300 ms, off, on 500-800 ms.
+        private bool IsFlashOn()
+        {
+            if (flashStartUtc == DateTime.MinValue) return false;
+            double ms = (DateTime.UtcNow - flashStartUtc).TotalMilliseconds;
+            if (ms >= 800) flashStartUtc = DateTime.MinValue;
+            return (ms >= 0 && ms < 300) || (ms >= 500 && ms < 800);
         }
 
         private void UpdateStatus(MapResult map)
