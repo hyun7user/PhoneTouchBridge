@@ -1,0 +1,16 @@
+# Build output
+dist/
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+
+# Downloaded at first start
+platform-tools/
+
+# Local machine state
+.wireless-phone.txt
+*.user
+*.suo
+Thumbs.db
+Desktop.ini

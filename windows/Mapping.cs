@@ -1,0 +1,269 @@
+using System;
+using System.Collections.Generic;
+
+namespace PhoneTouchBridge
+{
+    internal enum AspectMode
+    {
+        // Phone fills the target area; the image is stretched when the ratios differ.
+        Stretch = 0,
+        // Keep the phone ratio by using a centered part of the target area.
+        FitTarget = 1,
+        // Keep the phone ratio by using a centered part of the phone; touches that start
+        // outside it are ignored.
+        CropPhone = 2
+    }
+
+    // Immutable snapshot of the user's mapping choices; replaced as a whole when edited.
+    internal sealed class MappingSettings
+    {
+        public bool AutoRenderArea = true;
+        public double MarginLeft;
+        public double MarginTop;
+        public double MarginRight;
+        public double MarginBottom;
+        public AspectMode Mode = AspectMode.Stretch;
+        // Landscape width / height of the phone touch surface.
+        public double PhoneAspect = 20.0 / 9.0;
+
+        public MappingSettings Clone()
+        {
+            return (MappingSettings)MemberwiseClone();
+        }
+    }
+
+    internal sealed class MapResult
+    {
+        public IntPtr TopLevel;
+        // Area the emulator window offers (render child or client area), screen pixels.
+        public Native.RECT Base;
+        // Area that receives touches, screen pixels.
+        public Native.RECT Target;
+        // Part of the phone surface that is used, normalized 0..1.
+        public double PhoneX;
+        public double PhoneY = 0;
+        public double PhoneW = 1;
+        public double PhoneH = 1;
+
+        public bool UsesWholePhone
+        {
+            get { return PhoneX <= 0 && PhoneY <= 0 && PhoneW >= 1 && PhoneH >= 1; }
+        }
+
+        public bool IsInsidePhoneArea(float x, float y)
+        {
+            return x >= PhoneX && x <= PhoneX + PhoneW && y >= PhoneY && y <= PhoneY + PhoneH;
+        }
+
+        // Normalized phone coordinate (already inside the used phone area) -> screen pixel.
+        public Native.POINT Map(float x, float y)
+        {
+            if (Single.IsNaN(x) || Single.IsInfinity(x) || Single.IsNaN(y) || Single.IsInfinity(y))
+                throw new System.IO.InvalidDataException("Contact coordinate is not finite.");
+            double nx = Clamp01((x - PhoneX) / PhoneW);
+            double ny = Clamp01((y - PhoneY) / PhoneH);
+            int width = Target.Right - Target.Left;
+            int height = Target.Bottom - Target.Top;
+            return new Native.POINT
+            {
+                X = Target.Left + (int)Math.Round(nx * Math.Max(0, width - 1)),
+                Y = Target.Top + (int)Math.Round(ny * Math.Max(0, height - 1))
+            };
+        }
+
+        private static double Clamp01(double value)
+        {
+            return Math.Max(0.0, Math.Min(1.0, value));
+        }
+    }
+
+    internal static class AreaLayout
+    {
+        public const double MaxMarginTotal = 90.0;
+
+        // Pure layout math so it can be self-tested without real windows.
+        public static MapResult Compute(Native.RECT baseRect, MappingSettings settings)
+        {
+            double width = baseRect.Right - baseRect.Left;
+            double height = baseRect.Bottom - baseRect.Top;
+            double left = Clamp(settings.MarginLeft, 0, MaxMarginTotal);
+            double right = Clamp(settings.MarginRight, 0, MaxMarginTotal - left);
+            double top = Clamp(settings.MarginTop, 0, MaxMarginTotal);
+            double bottom = Clamp(settings.MarginBottom, 0, MaxMarginTotal - top);
+
+            double x0 = baseRect.Left + width * left / 100.0;
+            double x1 = baseRect.Right - width * right / 100.0;
+            double y0 = baseRect.Top + height * top / 100.0;
+            double y1 = baseRect.Bottom - height * bottom / 100.0;
+
+            MapResult result = new MapResult();
+            result.Base = baseRect;
+
+            double phoneAspect = settings.PhoneAspect;
+            if (Double.IsNaN(phoneAspect) || phoneAspect <= 0) phoneAspect = 20.0 / 9.0;
+            double areaWidth = x1 - x0;
+            double areaHeight = y1 - y0;
+            double areaAspect = areaWidth / Math.Max(1.0, areaHeight);
+
+            if (settings.Mode == AspectMode.FitTarget)
+            {
+                if (phoneAspect > areaAspect)
+                {
+                    double used = areaWidth / phoneAspect;
+                    y0 += (areaHeight - used) / 2;
+                    y1 = y0 + used;
+                }
+                else
+                {
+                    double used = areaHeight * phoneAspect;
+                    x0 += (areaWidth - used) / 2;
+                    x1 = x0 + used;
+                }
+            }
+            else if (settings.Mode == AspectMode.CropPhone)
+            {
+                if (phoneAspect > areaAspect)
+                {
+                    result.PhoneW = areaAspect / phoneAspect;
+                    result.PhoneX = (1 - result.PhoneW) / 2;
+                }
+                else
+                {
+                    result.PhoneH = phoneAspect / areaAspect;
+                    result.PhoneY = (1 - result.PhoneH) / 2;
+                }
+            }
+
+            result.Target = new Native.RECT(
+                (int)Math.Round(x0), (int)Math.Round(y0),
+                Math.Max((int)Math.Round(x0) + 1, (int)Math.Round(x1)),
+                Math.Max((int)Math.Round(y0) + 1, (int)Math.Round(y1)));
+            return result;
+        }
+
+        private static double Clamp(double value, double min, double max)
+        {
+            if (Double.IsNaN(value)) return min;
+            return Math.Max(min, Math.Min(max, value));
+        }
+    }
+
+    // Finds the area of a window to map onto. Not thread-safe: one instance per thread.
+    internal sealed class WindowMapper
+    {
+        private IntPtr cachedTop;
+        private IntPtr cachedSurface;
+
+        public MapResult Compute(IntPtr topLevel, MappingSettings settings)
+        {
+            if (topLevel == IntPtr.Zero || !Native.IsWindow(topLevel) || Native.IsIconic(topLevel)) return null;
+            IntPtr surface = topLevel;
+            if (settings.AutoRenderArea)
+            {
+                if (cachedTop != topLevel || cachedSurface == topLevel || !Native.IsWindow(cachedSurface))
+                {
+                    cachedTop = topLevel;
+                    cachedSurface = FindRenderSurface(topLevel);
+                }
+                surface = cachedSurface;
+            }
+            Native.RECT baseRect;
+            if (!Native.TryGetClientScreenRect(surface, out baseRect))
+            {
+                cachedTop = IntPtr.Zero;
+                if (surface == topLevel || !Native.TryGetClientScreenRect(topLevel, out baseRect)) return null;
+            }
+            MapResult result = AreaLayout.Compute(baseRect, settings);
+            result.TopLevel = topLevel;
+            return result;
+        }
+
+        // Emulators such as MuMu draw a title bar or toolbar inside the top-level client area
+        // and the Android screen in a child window. Use the smallest visible child that still
+        // covers at least 40% of the window; fall back to the whole client area.
+        public static IntPtr FindRenderSurface(IntPtr topLevel)
+        {
+            Native.RECT outer;
+            if (!Native.GetClientRect(topLevel, out outer)) return topLevel;
+            long outerArea = (long)(outer.Right - outer.Left) * (outer.Bottom - outer.Top);
+            if (outerArea <= 0) return topLevel;
+
+            IntPtr best = topLevel;
+            long bestArea = outerArea;
+            Native.EnumChildWindows(topLevel, delegate(IntPtr child, IntPtr state)
+            {
+                Native.RECT rect;
+                if (!Native.IsWindowVisible(child) || !Native.GetClientRect(child, out rect)) return true;
+                long area = (long)(rect.Right - rect.Left) * (rect.Bottom - rect.Top);
+                if (area * 10 >= outerArea * 4 && area < bestArea)
+                {
+                    best = child;
+                    bestArea = area;
+                }
+                return true;
+            }, IntPtr.Zero);
+            return best;
+        }
+    }
+
+    // Drops pointers that start outside the used phone area (CropPhone mode) and keeps the
+    // DOWN/UP sequence consistent for the remaining pointers.
+    internal sealed class PhoneAreaFilter
+    {
+        private readonly HashSet<byte> ignored = new HashSet<byte>();
+        private readonly HashSet<byte> decided = new HashSet<byte>();
+
+        public void Reset()
+        {
+            ignored.Clear();
+            decided.Clear();
+        }
+
+        public TouchFrame Process(TouchFrame frame, MapResult map)
+        {
+            if (frame.Type == FrameType.Cancel)
+            {
+                Reset();
+                return frame;
+            }
+
+            // Decide once per pointer, when it is first seen, whether it is used.
+            for (int i = 0; i < frame.Contacts.Length; i++)
+            {
+                Contact contact = frame.Contacts[i];
+                if (decided.Add(contact.Id) && !map.IsInsidePhoneArea(contact.X, contact.Y))
+                    ignored.Add(contact.Id);
+            }
+
+            TouchFrame result = frame;
+            if (ignored.Count > 0)
+            {
+                List<Contact> kept = new List<Contact>(frame.Contacts.Length);
+                for (int i = 0; i < frame.Contacts.Length; i++)
+                    if (!ignored.Contains(frame.Contacts[i].Id)) kept.Add(frame.Contacts[i]);
+                byte type = frame.Type;
+                byte changed = frame.ChangedId;
+                if ((type == FrameType.Down || type == FrameType.Up) && ignored.Contains(changed))
+                {
+                    type = FrameType.Move;
+                    changed = 255;
+                }
+                result = new TouchFrame
+                {
+                    Type = type,
+                    ChangedId = changed,
+                    Sequence = frame.Sequence,
+                    EventTimeNanos = frame.EventTimeNanos,
+                    Contacts = kept.ToArray()
+                };
+            }
+
+            if (frame.Type == FrameType.Up)
+            {
+                ignored.Remove(frame.ChangedId);
+                decided.Remove(frame.ChangedId);
+            }
+            return result;
+        }
+    }
+}

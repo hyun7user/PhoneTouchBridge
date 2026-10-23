@@ -1,0 +1,173 @@
+using System;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace PhoneTouchBridge
+{
+    internal static class Program
+    {
+        public const int DefaultPort = 27184;
+
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            Console.OutputEncoding = Encoding.UTF8;
+            Native.EnablePerMonitorDpiAwareness();
+            int port = DefaultPort;
+            double phoneAspect = 0;
+            try
+            {
+                for (int i = 0; i < args.Length; i++)
+                {
+                    string arg = args[i];
+                    if (arg == "--selftest")
+                    {
+                        SelfTest.Run();
+                        return 0;
+                    }
+                    if (arg == "--port" && i + 1 < args.Length)
+                        port = Int32.Parse(args[++i], CultureInfo.InvariantCulture);
+                    else if (arg == "--phone-aspect" && i + 1 < args.Length)
+                        phoneAspect = Double.Parse(args[++i], CultureInfo.InvariantCulture);
+                    else if (arg == "--help" || arg == "-h")
+                    {
+                        Console.WriteLine("PhoneTouchBridge.exe [--port N] [--phone-aspect W/H] | --selftest");
+                        return 0;
+                    }
+                    else
+                        throw new ArgumentException("Unknown or incomplete option: " + arg);
+                }
+                if (port < 1 || port > 65535) throw new ArgumentOutOfRangeException("port");
+                if (phoneAspect < 0 || phoneAspect > 10) phoneAspect = 0;
+                if (phoneAspect > 0 && phoneAspect < 1) phoneAspect = 1 / phoneAspect;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("ERROR: " + ex.Message);
+                return 1;
+            }
+
+            // Shared with the older S20 touch bridges so two injectors never run at once.
+            bool ownsMutex;
+            using (Mutex mutex = new Mutex(true, "Local\\S20TouchBridge.Active", out ownsMutex))
+            {
+                if (!ownsMutex)
+                {
+                    Console.Error.WriteLine("ERROR: Another touch bridge is already running. Close it first.");
+                    return 1;
+                }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new MainForm(port, phoneAspect));
+                return 0;
+            }
+        }
+    }
+
+    internal static class SelfTest
+    {
+        public static void Run()
+        {
+            Assert(Marshal.SizeOf(typeof(Native.POINTER_INFO)) == 96, "Unexpected x64 POINTER_INFO size.");
+            Assert(Marshal.SizeOf(typeof(Native.POINTER_TOUCH_INFO)) == 144, "Unexpected x64 POINTER_TOUCH_INFO size.");
+
+            byte[] packet = new byte[36];
+            WriteUInt32(packet, 0, Protocol.Magic);
+            packet[4] = 1;
+            packet[5] = FrameType.Down;
+            packet[6] = 7;
+            packet[7] = 1;
+            WriteUInt32(packet, 8, 42);
+            packet[20] = 7;
+            WriteSingle(packet, 24, 0.25f);
+            WriteSingle(packet, 28, 0.75f);
+            WriteSingle(packet, 32, 0.5f);
+            TouchFrame frame = Protocol.ReadFrame(new MemoryStream(packet));
+            Assert(frame.Type == FrameType.Down && frame.ChangedId == 7 && frame.Sequence == 42, "Header decode failed.");
+            Assert(frame.Contacts.Length == 1 && Math.Abs(frame.Contacts[0].X - 0.25f) < 0.0001f, "Contact decode failed.");
+
+            Native.RECT window = new Native.RECT(100, 200, 1100, 700); // 1000 x 500, ratio 2.0
+
+            MappingSettings stretch = new MappingSettings();
+            MapResult m = AreaLayout.Compute(window, stretch);
+            AssertPoint(m.Map(0.5f, 0.5f), 600, 450, "stretch center");
+            AssertPoint(m.Map(0f, 0f), 100, 200, "stretch corner");
+
+            MappingSettings margins = new MappingSettings();
+            margins.MarginLeft = 10; margins.MarginTop = 20; margins.MarginRight = 10; margins.MarginBottom = 0;
+            m = AreaLayout.Compute(window, margins);
+            AssertRect(m.Target, 200, 300, 1000, 700, "margins");
+
+            MappingSettings fit = new MappingSettings();
+            fit.Mode = AspectMode.FitTarget;
+            fit.PhoneAspect = 2.5; // wider than the window: full width, 400 px tall, centered
+            m = AreaLayout.Compute(window, fit);
+            AssertRect(m.Target, 100, 250, 1100, 650, "fit wide phone");
+            fit.PhoneAspect = 1.0; // narrower: full height, 500 px wide, centered
+            m = AreaLayout.Compute(window, fit);
+            AssertRect(m.Target, 350, 200, 850, 700, "fit narrow phone");
+
+            MappingSettings crop = new MappingSettings();
+            crop.Mode = AspectMode.CropPhone;
+            crop.PhoneAspect = 2.5; // window/phone = 0.8 of the phone width is used
+            m = AreaLayout.Compute(window, crop);
+            AssertRect(m.Target, 100, 200, 1100, 700, "crop target");
+            Assert(Math.Abs(m.PhoneW - 0.8) < 1e-9 && Math.Abs(m.PhoneX - 0.1) < 1e-9, "crop phone area");
+            AssertPoint(m.Map(0.1f, 0f), 100, 200, "crop left edge");
+            AssertPoint(m.Map(0.9f, 1f), 1099, 699, "crop right edge");
+
+            PhoneAreaFilter filter = new PhoneAreaFilter();
+            TouchFrame outside = filter.Process(TouchFrame.Create(FrameType.Down, 1,
+                new Contact(1, 0.05f, 0.5f, 0.5f)), m);
+            Assert(outside.Type == FrameType.Move && outside.Contacts.Length == 0, "band touch must be ignored");
+            TouchFrame inside = filter.Process(TouchFrame.Create(FrameType.Down, 2,
+                new Contact(1, 0.05f, 0.5f, 0.5f), new Contact(2, 0.5f, 0.5f, 0.5f)), m);
+            Assert(inside.Type == FrameType.Down && inside.ChangedId == 2 && inside.Contacts.Length == 1
+                && inside.Contacts[0].Id == 2, "inside touch must pass, band touch stays hidden");
+            TouchFrame moved = filter.Process(TouchFrame.Create(FrameType.Move, 255,
+                new Contact(1, 0.5f, 0.5f, 0.5f), new Contact(2, 0.6f, 0.5f, 0.5f)), m);
+            Assert(moved.Contacts.Length == 1 && moved.Contacts[0].Id == 2, "ignored pointer stays ignored after moving in");
+            TouchFrame upIgnored = filter.Process(TouchFrame.Create(FrameType.Up, 1,
+                new Contact(1, 0.5f, 0.5f, 0.5f), new Contact(2, 0.6f, 0.5f, 0.5f)), m);
+            Assert(upIgnored.Type == FrameType.Move && upIgnored.Contacts.Length == 1, "ignored UP becomes MOVE");
+            TouchFrame again = filter.Process(TouchFrame.Create(FrameType.Down, 1,
+                new Contact(1, 0.5f, 0.5f, 0.5f), new Contact(2, 0.6f, 0.5f, 0.5f)), m);
+            Assert(again.Type == FrameType.Down && again.Contacts.Length == 2, "released id is decided again");
+
+            Console.WriteLine("Self-test passed: ABI layouts, STP1 decode, area/ratio layout, phone band filter.");
+        }
+
+        private static void AssertPoint(Native.POINT p, int x, int y, string what)
+        {
+            Assert(p.X == x && p.Y == y, what + ": expected " + x + "," + y + " got " + p.X + "," + p.Y);
+        }
+
+        private static void AssertRect(Native.RECT r, int l, int t, int right, int b, string what)
+        {
+            Assert(r.Left == l && r.Top == t && r.Right == right && r.Bottom == b,
+                what + ": got " + r.Left + "," + r.Top + "," + r.Right + "," + r.Bottom);
+        }
+
+        private static void Assert(bool condition, string message)
+        {
+            if (!condition) throw new InvalidOperationException("Self-test failed: " + message);
+        }
+
+        private static void WriteUInt32(byte[] data, int offset, uint value)
+        {
+            data[offset] = (byte)value;
+            data[offset + 1] = (byte)(value >> 8);
+            data[offset + 2] = (byte)(value >> 16);
+            data[offset + 3] = (byte)(value >> 24);
+        }
+
+        private static void WriteSingle(byte[] data, int offset, float value)
+        {
+            Array.Copy(BitConverter.GetBytes(value), 0, data, offset, 4);
+        }
+    }
+}

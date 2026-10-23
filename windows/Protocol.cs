@@ -1,0 +1,125 @@
+using System;
+using System.IO;
+
+namespace PhoneTouchBridge
+{
+    internal static class FrameType
+    {
+        public const byte Down = 1;
+        public const byte Move = 2;
+        public const byte Up = 3;
+        public const byte Cancel = 4;
+        public const byte Heartbeat = 5;
+    }
+
+    internal struct Contact
+    {
+        public byte Id;
+        public float X;
+        public float Y;
+        public float Pressure;
+        public Contact(byte id, float x, float y, float pressure)
+        {
+            Id = id; X = x; Y = y; Pressure = pressure;
+        }
+    }
+
+    internal sealed class TouchFrame
+    {
+        public byte Type;
+        public byte ChangedId;
+        public uint Sequence;
+        public long EventTimeNanos;
+        public Contact[] Contacts;
+
+        public bool TryFind(byte id, out Contact contact)
+        {
+            for (int i = 0; i < Contacts.Length; i++)
+            {
+                if (Contacts[i].Id == id)
+                {
+                    contact = Contacts[i];
+                    return true;
+                }
+            }
+            contact = new Contact();
+            return false;
+        }
+
+        public static TouchFrame Create(byte type, byte changedId, params Contact[] contacts)
+        {
+            return new TouchFrame { Type = type, ChangedId = changedId, Contacts = contacts };
+        }
+    }
+
+    // STP1 wire protocol, see docs/protocol.md.
+    internal static class Protocol
+    {
+        public const uint Magic = 0x31505453;
+        public const int MaxContacts = 10;
+
+        public static TouchFrame ReadFrame(Stream stream)
+        {
+            byte[] header = ReadExactly(stream, 20);
+            if (ReadUInt32(header, 0) != Magic) throw new InvalidDataException("Invalid STP1 magic.");
+            if (header[4] != 1) throw new InvalidDataException("Unsupported protocol version: " + header[4]);
+            if (header[5] < FrameType.Down || header[5] > FrameType.Heartbeat)
+                throw new InvalidDataException("Unknown event type: " + header[5]);
+            int count = header[7];
+            if (count > MaxContacts) throw new InvalidDataException("Contact count exceeds maximum: " + count);
+            byte[] body = ReadExactly(stream, count * 16);
+            Contact[] contacts = new Contact[count];
+            for (int i = 0; i < count; i++)
+            {
+                int offset = i * 16;
+                contacts[i] = new Contact(body[offset], ReadSingle(body, offset + 4),
+                    ReadSingle(body, offset + 8), ReadSingle(body, offset + 12));
+            }
+            return new TouchFrame
+            {
+                Type = header[5],
+                ChangedId = header[6],
+                Sequence = ReadUInt32(header, 8),
+                EventTimeNanos = ReadInt64(header, 12),
+                Contacts = contacts
+            };
+        }
+
+        private static byte[] ReadExactly(Stream stream, int count)
+        {
+            byte[] buffer = new byte[count];
+            int offset = 0;
+            while (offset < count)
+            {
+                int read = stream.Read(buffer, offset, count - offset);
+                if (read == 0) throw new EndOfStreamException("Remote endpoint closed the connection.");
+                offset += read;
+            }
+            return buffer;
+        }
+
+        private static uint ReadUInt32(byte[] data, int offset)
+        {
+            return (uint)(data[offset] | data[offset + 1] << 8 | data[offset + 2] << 16 | data[offset + 3] << 24);
+        }
+
+        private static long ReadInt64(byte[] data, int offset)
+        {
+            uint low = ReadUInt32(data, offset);
+            uint high = ReadUInt32(data, offset + 4);
+            return unchecked((long)(((ulong)high << 32) | low));
+        }
+
+        private static float ReadSingle(byte[] data, int offset)
+        {
+            if (!BitConverter.IsLittleEndian)
+            {
+                byte[] copy = new byte[4];
+                Array.Copy(data, offset, copy, 0, 4);
+                Array.Reverse(copy);
+                return BitConverter.ToSingle(copy, 0);
+            }
+            return BitConverter.ToSingle(data, offset);
+        }
+    }
+}

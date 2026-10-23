@@ -1,0 +1,113 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+
+namespace PhoneTouchBridge
+{
+    internal sealed class StoredSettings
+    {
+        public MappingSettings Mapping = new MappingSettings();
+        // 0 = use the ratio detected from the phone at launch.
+        public double PhoneAspectOverride;
+        public bool ShowOverlay = true;
+        public string TargetProcess;
+        public string TargetTitle;
+    }
+
+    // Plain key=value file in %APPDATA%\PhoneTouchBridge; unknown or broken values fall back to defaults.
+    internal static class SettingsStore
+    {
+        private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
+
+        public static string FilePath
+        {
+            get
+            {
+                string folder = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PhoneTouchBridge");
+                return Path.Combine(folder, "settings.ini");
+            }
+        }
+
+        public static StoredSettings Load()
+        {
+            StoredSettings result = new StoredSettings();
+            Dictionary<string, string> values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (!File.Exists(FilePath)) return result;
+                foreach (string line in File.ReadAllLines(FilePath, Encoding.UTF8))
+                {
+                    int split = line.IndexOf('=');
+                    if (split > 0) values[line.Substring(0, split).Trim()] = line.Substring(split + 1).Trim();
+                }
+            }
+            catch (IOException) { return result; }
+            catch (UnauthorizedAccessException) { return result; }
+
+            MappingSettings m = result.Mapping;
+            m.AutoRenderArea = GetBool(values, "autoRenderArea", true);
+            m.MarginLeft = GetDouble(values, "marginLeft", 0);
+            m.MarginTop = GetDouble(values, "marginTop", 0);
+            m.MarginRight = GetDouble(values, "marginRight", 0);
+            m.MarginBottom = GetDouble(values, "marginBottom", 0);
+            int mode = (int)GetDouble(values, "aspectMode", 0);
+            m.Mode = Enum.IsDefined(typeof(AspectMode), mode) ? (AspectMode)mode : AspectMode.Stretch;
+            result.PhoneAspectOverride = GetDouble(values, "phoneAspect", 0);
+            result.ShowOverlay = GetBool(values, "showOverlay", true);
+            string value;
+            if (values.TryGetValue("targetProcess", out value) && value.Length > 0) result.TargetProcess = value;
+            if (values.TryGetValue("targetTitle", out value) && value.Length > 0) result.TargetTitle = value;
+            return result;
+        }
+
+        public static void Save(StoredSettings settings)
+        {
+            MappingSettings m = settings.Mapping;
+            StringBuilder text = new StringBuilder();
+            Append(text, "autoRenderArea", m.AutoRenderArea ? "1" : "0");
+            Append(text, "marginLeft", m.MarginLeft.ToString("0.###", Invariant));
+            Append(text, "marginTop", m.MarginTop.ToString("0.###", Invariant));
+            Append(text, "marginRight", m.MarginRight.ToString("0.###", Invariant));
+            Append(text, "marginBottom", m.MarginBottom.ToString("0.###", Invariant));
+            Append(text, "aspectMode", ((int)m.Mode).ToString(Invariant));
+            Append(text, "phoneAspect", settings.PhoneAspectOverride.ToString("0.####", Invariant));
+            Append(text, "showOverlay", settings.ShowOverlay ? "1" : "0");
+            Append(text, "targetProcess", settings.TargetProcess ?? "");
+            Append(text, "targetTitle", settings.TargetTitle ?? "");
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+                File.WriteAllText(FilePath, text.ToString(), new UTF8Encoding(false));
+            }
+            catch (IOException ex) { Console.WriteLine("Could not save settings: " + ex.Message); }
+            catch (UnauthorizedAccessException ex) { Console.WriteLine("Could not save settings: " + ex.Message); }
+        }
+
+        private static void Append(StringBuilder text, string key, string value)
+        {
+            // Titles cannot contain line breaks in practice; strip them so the file stays line-based.
+            text.Append(key).Append('=').Append(value.Replace("\r", " ").Replace("\n", " ")).Append("\r\n");
+        }
+
+        private static double GetDouble(Dictionary<string, string> values, string key, double fallback)
+        {
+            string text;
+            double value;
+            if (values.TryGetValue(key, out text)
+                && Double.TryParse(text, NumberStyles.Float, Invariant, out value)
+                && !Double.IsNaN(value) && !Double.IsInfinity(value))
+                return value;
+            return fallback;
+        }
+
+        private static bool GetBool(Dictionary<string, string> values, string key, bool fallback)
+        {
+            string text;
+            if (!values.TryGetValue(key, out text)) return fallback;
+            return text == "1" || text.Equals("true", StringComparison.OrdinalIgnoreCase);
+        }
+    }
+}

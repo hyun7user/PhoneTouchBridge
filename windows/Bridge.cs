@@ -1,0 +1,278 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net.Sockets;
+using System.Threading;
+
+namespace PhoneTouchBridge
+{
+    internal sealed class WindowInfo
+    {
+        public IntPtr Handle;
+        public string Title;
+        public string ProcessName;
+
+        public override string ToString()
+        {
+            return Title + "  —  " + ProcessName;
+        }
+
+        // Visible, non-tool, non-cloaked top-level windows with a title, excluding this process.
+        public static List<WindowInfo> ListCandidates()
+        {
+            int ownPid = Process.GetCurrentProcess().Id;
+            List<WindowInfo> result = new List<WindowInfo>();
+            Native.EnumWindows(delegate(IntPtr hwnd, IntPtr state)
+            {
+                if (!Native.IsWindowVisible(hwnd)) return true;
+                long exStyle = Native.GetWindowLongPtr(hwnd, Native.GWL_EXSTYLE).ToInt64();
+                if ((exStyle & Native.WS_EX_TOOLWINDOW) != 0) return true;
+                int cloaked;
+                if (Native.DwmGetWindowAttribute(hwnd, Native.DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0)
+                    return true;
+                string title = Native.GetTitle(hwnd);
+                if (title.Length == 0) return true;
+                WindowInfo info = Describe(hwnd);
+                if (info != null && info.ProcessId != ownPid) result.Add(info);
+                return true;
+            }, IntPtr.Zero);
+            return result;
+        }
+
+        public int ProcessId;
+
+        public static WindowInfo Describe(IntPtr hwnd)
+        {
+            uint pid;
+            Native.GetWindowThreadProcessId(hwnd, out pid);
+            string processName = "?";
+            try
+            {
+                using (Process process = Process.GetProcessById((int)pid))
+                    processName = process.ProcessName;
+            }
+            catch (ArgumentException) { return null; }
+            catch (InvalidOperationException) { return null; }
+            return new WindowInfo
+            {
+                Handle = hwnd,
+                Title = Native.GetTitle(hwnd),
+                ProcessName = processName,
+                ProcessId = (int)pid
+            };
+        }
+    }
+
+    // The chosen target window, shared by the UI and worker threads. When the window
+    // closes it is found again by process name (and title when possible).
+    internal sealed class TargetSelection
+    {
+        private readonly object sync = new object();
+        private IntPtr handle;
+        private string processName;
+        private string title;
+        private DateTime nextSearchUtc;
+
+        public string ProcessName { get { lock (sync) return processName; } }
+        public string Title { get { lock (sync) return title; } }
+
+        public void Set(WindowInfo info)
+        {
+            lock (sync)
+            {
+                handle = info == null ? IntPtr.Zero : info.Handle;
+                processName = info == null ? null : info.ProcessName;
+                title = info == null ? null : info.Title;
+                nextSearchUtc = DateTime.MinValue;
+            }
+        }
+
+        public void Restore(string savedProcess, string savedTitle)
+        {
+            lock (sync)
+            {
+                handle = IntPtr.Zero;
+                processName = savedProcess;
+                title = savedTitle;
+                nextSearchUtc = DateTime.MinValue;
+            }
+        }
+
+        public IntPtr Resolve()
+        {
+            lock (sync)
+            {
+                if (handle != IntPtr.Zero && Native.IsWindow(handle)) return handle;
+                handle = IntPtr.Zero;
+                if (String.IsNullOrEmpty(processName) || DateTime.UtcNow < nextSearchUtc) return IntPtr.Zero;
+                nextSearchUtc = DateTime.UtcNow.AddSeconds(1);
+                WindowInfo sameProcess = null;
+                foreach (WindowInfo info in WindowInfo.ListCandidates())
+                {
+                    if (!String.Equals(info.ProcessName, processName, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (String.Equals(info.Title, title, StringComparison.Ordinal))
+                    {
+                        sameProcess = info;
+                        break;
+                    }
+                    if (sameProcess == null) sameProcess = info;
+                }
+                if (sameProcess != null)
+                {
+                    handle = sameProcess.Handle;
+                    title = sameProcess.Title;
+                }
+                return handle;
+            }
+        }
+    }
+
+    internal enum BridgeState
+    {
+        WaitingForPhone,
+        Connected,
+        NoTarget,
+        TargetNotInFront,
+        Active
+    }
+
+    // Reads frames from the phone app and injects them on a dedicated thread.
+    internal sealed class BridgeWorker
+    {
+        private readonly int port;
+        private readonly TargetSelection selection;
+        private readonly Func<MappingSettings> settings;
+        private readonly Thread thread;
+        private volatile bool running = true;
+        private volatile BridgeState state = BridgeState.WaitingForPhone;
+        private volatile string lastError = "";
+        private TcpClient client;
+
+        public BridgeWorker(int port, TargetSelection selection, Func<MappingSettings> settings)
+        {
+            this.port = port;
+            this.selection = selection;
+            this.settings = settings;
+            thread = new Thread(Run);
+            thread.IsBackground = true;
+            thread.Name = "PhoneTouchBridge";
+        }
+
+        public BridgeState State { get { return state; } }
+        public string LastError { get { return lastError; } }
+        public int Port { get { return port; } }
+
+        public void Start() { thread.Start(); }
+
+        public void Stop()
+        {
+            running = false;
+            TcpClient current = client;
+            if (current != null) current.Close();
+            thread.Join(2000);
+        }
+
+        private void Run()
+        {
+            TouchInjector injector;
+            try
+            {
+                injector = new TouchInjector(Protocol.MaxContacts);
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                lastError = "Touch injection is unavailable: " + ex.Message;
+                Console.Error.WriteLine("ERROR: " + lastError);
+                return;
+            }
+            PhoneAreaFilter filter = new PhoneAreaFilter();
+            WindowMapper mapper = new WindowMapper();
+            while (running)
+            {
+                // adb accepts the local connection even before the phone app listens, so the
+                // phone only counts as connected once a frame (or idle heartbeat) arrives.
+                bool receivedFrame = false;
+                try
+                {
+                    using (TcpClient tcp = new TcpClient())
+                    {
+                        client = tcp;
+                        tcp.NoDelay = true;
+                        tcp.Connect("127.0.0.1", port);
+                        using (NetworkStream stream = tcp.GetStream())
+                        {
+                            stream.ReadTimeout = 2000;
+                            while (running)
+                            {
+                                TouchFrame frame = Protocol.ReadFrame(stream);
+                                if (!receivedFrame)
+                                {
+                                    receivedFrame = true;
+                                    state = BridgeState.Connected;
+                                    Console.WriteLine("Phone connected.");
+                                }
+                                Process(frame, injector, filter, mapper);
+                            }
+                        }
+                    }
+                }
+                catch (IOException ex) { Disconnected(injector, filter, receivedFrame ? "Connection lost: " + ex.Message : null); }
+                catch (SocketException) { Disconnected(injector, filter, null); }
+                catch (ObjectDisposedException) { Disconnected(injector, filter, null); }
+                catch (Exception ex)
+                {
+                    // Bad data or an unexpected state: drop the connection and start clean.
+                    lastError = DateTime.Now.ToString("HH:mm:ss") + " " + ex.Message;
+                    Disconnected(injector, filter, "Bridge error, reconnecting: " + ex.Message);
+                }
+                finally { client = null; }
+                if (running) Thread.Sleep(500);
+            }
+            injector.CancelAll();
+        }
+
+        private void Disconnected(TouchInjector injector, PhoneAreaFilter filter, string message)
+        {
+            injector.CancelAll();
+            filter.Reset();
+            state = BridgeState.WaitingForPhone;
+            if (message != null && running) Console.WriteLine(message);
+        }
+
+        private void Process(TouchFrame frame, TouchInjector injector, PhoneAreaFilter filter, WindowMapper mapper)
+        {
+            MapResult map = mapper.Compute(selection.Resolve(), settings());
+            if (map == null)
+            {
+                injector.CancelAll();
+                filter.Reset();
+                state = BridgeState.NoTarget;
+                return;
+            }
+            frame = filter.Process(frame, map);
+            if (Native.GetForegroundWindow() != map.TopLevel)
+            {
+                injector.CancelAll();
+                state = BridgeState.TargetNotInFront;
+                return;
+            }
+            state = BridgeState.Active;
+            try
+            {
+                injector.Apply(frame, map);
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                // Windows occasionally rejects a frame; start over with a fresh injection
+                // context. Lifting every finger and touching again continues normally.
+                lastError = DateTime.Now.ToString("HH:mm:ss") + " " + ex.Message + " (" + ex.NativeErrorCode + ")";
+                Console.WriteLine("Touch frame rejected: " + lastError);
+                injector.Forget();
+                filter.Reset();
+                try { injector.Initialize(); }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
+        }
+    }
+}
