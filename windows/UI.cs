@@ -44,6 +44,8 @@ namespace PhoneTouchBridge
         public static readonly Color Connected = Color.FromArgb(0, 200, 83);
         public static readonly Color Disconnected = Color.FromArgb(255, 61, 61);
         private Color color = Connected;
+        // Screen x where the two sides of the phone band meet, or Int32.MinValue.
+        private int seamX = Int32.MinValue;
 
         public void ShowArea(MapResult map, Color outline)
         {
@@ -52,10 +54,13 @@ namespace PhoneTouchBridge
                 if (Visible) Hide();
                 return;
             }
-            bool changed = !SameRect(baseRect, map.Base) || !SameRect(targetRect, map.Target) || color != outline;
+            int seam = map.HasBand ? map.SeamScreenX : Int32.MinValue;
+            bool changed = !SameRect(baseRect, map.Base) || !SameRect(targetRect, map.Target)
+                || color != outline || seam != seamX;
             baseRect = map.Base;
             targetRect = map.Target;
             color = outline;
+            seamX = seam;
             Rectangle bounds = Rectangle.FromLTRB(baseRect.Left - Pad, baseRect.Top - Pad,
                 baseRect.Right + Pad, baseRect.Bottom + Pad);
             if (Bounds != bounds) Bounds = bounds;
@@ -77,6 +82,14 @@ namespace PhoneTouchBridge
             {
                 e.Graphics.DrawRectangle(targetPen, targetRect.Left - ox - 1, targetRect.Top - oy - 1,
                     targetRect.Right - targetRect.Left + 1, targetRect.Bottom - targetRect.Top + 1);
+            }
+            if (seamX != Int32.MinValue)
+            {
+                using (Pen seamPen = new Pen(color, 2f))
+                {
+                    seamPen.DashStyle = DashStyle.Dash;
+                    e.Graphics.DrawLine(seamPen, seamX - ox, targetRect.Top - oy, seamX - ox, targetRect.Bottom - oy - 1);
+                }
             }
         }
 
@@ -114,6 +127,9 @@ namespace PhoneTouchBridge
         private readonly NumericUpDown phoneAspect = new NumericUpDown();
         private readonly CheckBox phoneAspectAuto = new CheckBox();
         private readonly CheckBox showOverlay = new CheckBox();
+        private readonly CheckBox bandEnabled = new CheckBox();
+        private readonly NumericUpDown bandCenter = new NumericUpDown();
+        private readonly NumericUpDown bandWidth = new NumericUpDown();
         private readonly Button resetButton = new Button();
         private readonly Label status = new Label();
         private readonly RadioButton usbMode = new RadioButton();
@@ -308,6 +324,22 @@ namespace PhoneTouchBridge
             aspectGroup.Controls.Add(aspectColumn);
             root.Controls.Add(aspectGroup);
 
+            GroupBox bandGroup = Group("폰 안 쓰는 띠 (세로)");
+            FlowLayoutPanel bandRow = Row();
+            bandEnabled.Text = "사용";
+            bandEnabled.AutoSize = true;
+            bandEnabled.Margin = new Padding(3, 6, 9, 3);
+            bandEnabled.CheckedChanged += delegate { ApplyFromControls(); };
+            bandRow.Controls.Add(bandEnabled);
+            bandRow.Controls.Add(Caption("위치 (왼쪽 0 ~ 오른쪽 100%)"));
+            SetUpPercent(bandCenter, 0, 100, 1m);
+            bandRow.Controls.Add(bandCenter);
+            bandRow.Controls.Add(Caption("폭 (%)"));
+            SetUpPercent(bandWidth, 1, (decimal)MappingSettings.MaxBandWidth, 1m);
+            bandRow.Controls.Add(bandWidth);
+            bandGroup.Controls.Add(bandRow);
+            root.Controls.Add(bandGroup);
+
             FlowLayoutPanel bottomRow = Row();
             showOverlay.Text = "터치 영역 계속 표시 (범위 조절할 때)";
             showOverlay.AutoSize = true;
@@ -377,6 +409,16 @@ namespace PhoneTouchBridge
             row.Controls.Add(box);
         }
 
+        private void SetUpPercent(NumericUpDown box, decimal min, decimal max, decimal step)
+        {
+            box.DecimalPlaces = 1;
+            box.Minimum = min;
+            box.Maximum = max;
+            box.Increment = step;
+            box.Width = 60;
+            box.ValueChanged += delegate { ApplyFromControls(); };
+        }
+
         private void AddMode(FlowLayoutPanel column, RadioButton button, string text)
         {
             button.Text = text;
@@ -400,6 +442,9 @@ namespace PhoneTouchBridge
             bool auto = stored.PhoneAspectOverride <= 0;
             phoneAspectAuto.Checked = auto;
             phoneAspect.Value = ToDecimal(auto ? detectedAspect : stored.PhoneAspectOverride, phoneAspect);
+            bandEnabled.Checked = m.BandEnabled;
+            bandCenter.Value = ToDecimal(m.BandCenter, bandCenter);
+            bandWidth.Value = ToDecimal(m.BandWidth, bandWidth);
             showOverlay.Checked = stored.ShowOverlay;
             usbMode.Checked = stored.Mode == ConnectionMode.Usb;
             wirelessMode.Checked = stored.Mode == ConnectionMode.Wireless;
@@ -432,6 +477,10 @@ namespace PhoneTouchBridge
             m.Mode = modeCropPhone.Checked ? AspectMode.CropPhone
                 : modeFitTarget.Checked ? AspectMode.FitTarget : AspectMode.Stretch;
             m.PhoneAspect = phoneAspectAuto.Checked ? detectedAspect : (double)phoneAspect.Value;
+            m.BandEnabled = bandEnabled.Checked;
+            m.BandCenter = (double)bandCenter.Value;
+            m.BandWidth = (double)bandWidth.Value;
+            bandCenter.Enabled = bandWidth.Enabled = bandEnabled.Checked;
             current = m;
 
             stored.Mapping = m.Clone();
@@ -560,8 +609,13 @@ namespace PhoneTouchBridge
                 lines.Add(String.Format("대상: {0}  [{1},{2}  {3}×{4}]", title, t.Left, t.Top,
                     t.Right - t.Left, t.Bottom - t.Top));
                 if (!map.UsesWholePhone)
-                    lines.Add(String.Format("폰 사용 영역: 가운데 {0:0}% (나머지 띠는 터치 무시)",
-                        map.PhoneW * map.PhoneH * 100));
+                {
+                    double used = map.PhoneW * map.PhoneH * (1 - (map.BandEnd - map.BandStart)) * 100;
+                    string where = map.HasBand
+                        ? String.Format("세로 띠 {0:0}~{1:0}% 제외", map.BandStart * 100, map.BandEnd * 100)
+                        : "가운데만";
+                    lines.Add(String.Format("폰 사용 영역: {0:0}% ({1}, 나머지는 터치 무시)", used, where));
+                }
             }
 
             if (state == BridgeState.TargetNotInFront)

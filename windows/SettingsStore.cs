@@ -61,6 +61,9 @@ namespace PhoneTouchBridge
             m.MarginBottom = GetDouble(values, "marginBottom", 0);
             int mode = (int)GetDouble(values, "aspectMode", 0);
             m.Mode = Enum.IsDefined(typeof(AspectMode), mode) ? (AspectMode)mode : AspectMode.Stretch;
+            m.BandEnabled = GetBool(values, "bandEnabled", false);
+            m.BandCenter = GetDouble(values, "bandCenter", 50);
+            m.BandWidth = GetDouble(values, "bandWidth", 20);
             result.PhoneAspectOverride = GetDouble(values, "phoneAspect", 0);
             result.ShowOverlay = GetBool(values, "showOverlayAlways", false);
             string value;
@@ -82,6 +85,9 @@ namespace PhoneTouchBridge
             Append(text, "marginRight", m.MarginRight.ToString("0.###", Invariant));
             Append(text, "marginBottom", m.MarginBottom.ToString("0.###", Invariant));
             Append(text, "aspectMode", ((int)m.Mode).ToString(Invariant));
+            Append(text, "bandEnabled", m.BandEnabled ? "1" : "0");
+            Append(text, "bandCenter", m.BandCenter.ToString("0.###", Invariant));
+            Append(text, "bandWidth", m.BandWidth.ToString("0.###", Invariant));
             Append(text, "phoneAspect", settings.PhoneAspectOverride.ToString("0.####", Invariant));
             Append(text, "showOverlayAlways", settings.ShowOverlay ? "1" : "0");
             Append(text, "targetProcess", settings.TargetProcess ?? "");

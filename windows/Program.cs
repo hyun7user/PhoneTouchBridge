@@ -160,7 +160,34 @@ namespace PhoneTouchBridge
                 new Contact(1, 0.5f, 0.5f, 0.5f), new Contact(2, 0.6f, 0.5f, 0.5f)), m);
             Assert(again.Type == FrameType.Down && again.Contacts.Length == 2, "released id is decided again");
 
-            Console.WriteLine("Self-test passed: ABI layouts, STP1 decode, area/ratio layout, phone band filter.");
+            // Band 40%..60% removed: phone 0..0.4 -> left half, 0.6..1 -> right half of the window.
+            MappingSettings band = new MappingSettings();
+            band.BandEnabled = true;
+            band.BandCenter = 50;
+            band.BandWidth = 20;
+            m = AreaLayout.Compute(window, band);
+            Assert(m.HasBand && Math.Abs(m.BandStart - 0.4) < 1e-9 && Math.Abs(m.BandEnd - 0.6) < 1e-9, "band bounds");
+            AssertPoint(m.Map(0f, 0.5f), 100, 450, "band left edge");
+            AssertPoint(m.Map(0.4f, 0.5f), 600, 450, "band left side meets the middle");
+            AssertPoint(m.Map(0.6f, 0.5f), 600, 450, "band right side meets the middle");
+            AssertPoint(m.Map(1f, 0.5f), 1099, 450, "band right edge");
+            AssertPoint(m.Map(0.5f, 0.5f), 600, 450, "finger slid into the band stays at the seam");
+            Assert(m.SeamScreenX == 600, "seam position: " + m.SeamScreenX);
+            PhoneAreaFilter bandFilter = new PhoneAreaFilter();
+            TouchFrame inBand = bandFilter.Process(TouchFrame.Create(FrameType.Down, 3,
+                new Contact(3, 0.5f, 0.5f, 0.5f)), m);
+            Assert(inBand.Type == FrameType.Move && inBand.Contacts.Length == 0, "touch starting in band is ignored");
+            TouchFrame beside = bandFilter.Process(TouchFrame.Create(FrameType.Down, 4,
+                new Contact(3, 0.5f, 0.5f, 0.5f), new Contact(4, 0.2f, 0.5f, 0.5f)), m);
+            Assert(beside.Type == FrameType.Down && beside.Contacts.Length == 1 && beside.Contacts[0].Id == 4,
+                "touch beside the band passes");
+            // Joined surface is 80% as wide: 2.5 * 0.8 = 2.0 matches the window, so nothing is cropped.
+            band.Mode = AspectMode.CropPhone;
+            band.PhoneAspect = 2.5;
+            m = AreaLayout.Compute(window, band);
+            Assert(Math.Abs(m.PhoneW - 1) < 1e-9 && Math.Abs(m.PhoneH - 1) < 1e-9, "band narrows the phone aspect");
+
+            Console.WriteLine("Self-test passed: ABI layouts, STP1 decode, area/ratio layout, phone band filter, ignored band.");
         }
 
         private static void AssertPoint(Native.POINT p, int x, int y, string what)

@@ -25,6 +25,11 @@ namespace PhoneTouchBridge
         public AspectMode Mode = AspectMode.Stretch;
         // Landscape width / height of the phone touch surface.
         public double PhoneAspect = 20.0 / 9.0;
+        // Vertical band on the phone that ignores touches; the parts on both sides are joined.
+        public bool BandEnabled;
+        public double BandCenter = 50; // percent of phone width
+        public double BandWidth = 20;  // percent of phone width
+        public const double MaxBandWidth = 80;
 
         public MappingSettings Clone()
         {
@@ -44,15 +49,46 @@ namespace PhoneTouchBridge
         public double PhoneY = 0;
         public double PhoneW = 1;
         public double PhoneH = 1;
+        // Ignored vertical band of the raw phone surface, normalized; empty when start == end.
+        public double BandStart;
+        public double BandEnd;
 
         public bool UsesWholePhone
         {
-            get { return PhoneX <= 0 && PhoneY <= 0 && PhoneW >= 1 && PhoneH >= 1; }
+            get { return PhoneX <= 0 && PhoneY <= 0 && PhoneW >= 1 && PhoneH >= 1 && BandEnd <= BandStart; }
+        }
+
+        public bool HasBand
+        {
+            get { return BandEnd > BandStart; }
         }
 
         public bool IsInsidePhoneArea(float x, float y)
         {
-            return x >= PhoneX && x <= PhoneX + PhoneW && y >= PhoneY && y <= PhoneY + PhoneH;
+            if (HasBand && x > BandStart && x < BandEnd) return false;
+            double bx = RemoveBand(x);
+            return bx >= PhoneX && bx <= PhoneX + PhoneW && y >= PhoneY && y <= PhoneY + PhoneH;
+        }
+
+        // Raw phone x -> x on the phone with the band cut out and both sides joined.
+        // A finger that slid into the band stays at the band edge.
+        public double RemoveBand(double x)
+        {
+            double width = BandEnd - BandStart;
+            if (width <= 0) return x;
+            if (x <= BandStart) return x / (1 - width);
+            if (x >= BandEnd) return (x - width) / (1 - width);
+            return BandStart / (1 - width);
+        }
+
+        // Where the two joined phone parts meet, as a screen x (for the overlay).
+        public int SeamScreenX
+        {
+            get
+            {
+                double nx = Clamp01((RemoveBand(BandStart) - PhoneX) / PhoneW);
+                return Target.Left + (int)Math.Round(nx * Math.Max(0, Target.Right - Target.Left - 1));
+            }
         }
 
         // Normalized phone coordinate (already inside the used phone area) -> screen pixel.
@@ -60,7 +96,7 @@ namespace PhoneTouchBridge
         {
             if (Single.IsNaN(x) || Single.IsInfinity(x) || Single.IsNaN(y) || Single.IsInfinity(y))
                 throw new System.IO.InvalidDataException("Contact coordinate is not finite.");
-            double nx = Clamp01((x - PhoneX) / PhoneW);
+            double nx = Clamp01((RemoveBand(x) - PhoneX) / PhoneW);
             double ny = Clamp01((y - PhoneY) / PhoneH);
             int width = Target.Right - Target.Left;
             int height = Target.Bottom - Target.Top;
@@ -101,6 +137,15 @@ namespace PhoneTouchBridge
 
             double phoneAspect = settings.PhoneAspect;
             if (Double.IsNaN(phoneAspect) || phoneAspect <= 0) phoneAspect = 20.0 / 9.0;
+            if (settings.BandEnabled)
+            {
+                double bandWidth = Clamp(settings.BandWidth, 0, MappingSettings.MaxBandWidth) / 100.0;
+                double center = Clamp(settings.BandCenter, 0, 100) / 100.0;
+                result.BandStart = Math.Max(0, center - bandWidth / 2);
+                result.BandEnd = Math.Min(1, center + bandWidth / 2);
+                // The joined phone surface is narrower than the physical one.
+                phoneAspect *= 1 - (result.BandEnd - result.BandStart);
+            }
             double areaWidth = x1 - x0;
             double areaHeight = y1 - y0;
             double areaAspect = areaWidth / Math.Max(1.0, areaHeight);
