@@ -92,10 +92,21 @@ public final class MainActivity extends Activity {
                 WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
     }
 
+    // Everything drawn here is temporary (fades out) so a long session cannot burn in the OLED.
     private static final class TouchSurface extends View {
+        private static final long STATUS_MS = 3000;
+        private static final long BAND_FLASH_MS = 1500;
+        private static final long BAND_TOUCH_FLASH_MS = 1000;
         private final FrameQueue queue;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fill = new Paint();
         private volatile boolean connected;
+        private volatile long statusUntil;
+        // Ignored band sent by the PC, normalized to the view width; empty when start >= end.
+        private volatile float bandStart;
+        private volatile float bandEnd;
+        private volatile long bandFlashStart;
+        private volatile long bandFlashUntil;
         private MotionEvent lastEvent;
 
         TouchSurface(Activity activity, FrameQueue queue) {
@@ -104,11 +115,30 @@ public final class MainActivity extends Activity {
             setBackgroundColor(Color.BLACK);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(3f);
+            fill.setStyle(Paint.Style.FILL);
             setFocusable(true);
         }
 
         void setConnected(final boolean value) {
             connected = value;
+            statusUntil = SystemClock.uptimeMillis() + STATUS_MS;
+            postInvalidateOnAnimation();
+            postDelayed(this::invalidate, STATUS_MS + 50);
+        }
+
+        // Called from the server thread when the PC sends band settings.
+        void setBand(float start, float end, boolean flash) {
+            bandStart = start;
+            bandEnd = end;
+            if (flash) flashBand(BAND_FLASH_MS);
+            else postInvalidateOnAnimation();
+        }
+
+        private void flashBand(long duration) {
+            if (bandEnd <= bandStart) return;
+            long now = SystemClock.uptimeMillis();
+            bandFlashStart = now;
+            bandFlashUntil = now + duration;
             postInvalidateOnAnimation();
         }
 
@@ -153,6 +183,11 @@ public final class MainActivity extends Activity {
             Frame frame = Frame.fromMotionEvent(type, changedId,
                     queue.nextSequence(), event, getWidth(), getHeight());
             queue.offer(frame);
+            if (type == Frame.DOWN && bandEnd > bandStart && getWidth() > 1) {
+                // A finger landing in the ignored band briefly shows where the band is.
+                float x = event.getX(event.getActionIndex()) / (getWidth() - 1);
+                if (x > bandStart && x < bandEnd) flashBand(BAND_TOUCH_FLASH_MS);
+            }
             replaceLastEvent(event);
             postInvalidateOnAnimation();
             return true;
@@ -177,8 +212,26 @@ public final class MainActivity extends Activity {
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            paint.setColor(connected ? 0xFF00C853 : 0xFFFF5252);
-            canvas.drawCircle(24f, 24f, 9f, paint);
+            long now = SystemClock.uptimeMillis();
+            if (now < statusUntil) {
+                paint.setColor(connected ? 0xFF00C853 : 0xFFFF5252);
+                canvas.drawCircle(24f, 24f, 9f, paint);
+            }
+
+            long flashEnd = bandFlashUntil;
+            if (now < flashEnd && bandEnd > bandStart) {
+                float remaining = (float) (flashEnd - now) / Math.max(1, flashEnd - bandFlashStart);
+                int alpha = (int) (255 * Math.min(1f, remaining * 1.5f));
+                float left = bandStart * getWidth();
+                float right = bandEnd * getWidth();
+                fill.setColor(Color.argb(alpha * 70 / 255, 255, 60, 60));
+                canvas.drawRect(left, 0, right, getHeight(), fill);
+                paint.setColor(Color.argb(alpha * 200 / 255, 255, 80, 80));
+                canvas.drawLine(left, 0, left, getHeight(), paint);
+                canvas.drawLine(right, 0, right, getHeight(), paint);
+                postInvalidateOnAnimation();
+            }
+
             MotionEvent snapshot = lastEvent;
             if (snapshot != null) {
                 paint.setColor(0x5500E5FF);
@@ -216,6 +269,7 @@ public final class MainActivity extends Activity {
                         socket.setKeepAlive(true);
                         surface.setConnected(true);
                         queue.resetForConnection();
+                        startConfigReader(socket);
                         BufferedOutputStream output = new BufferedOutputStream(socket.getOutputStream(), 4096);
                         long lastIdleKeepAlive = 0;
                         while (running && !socket.isClosed()) {
@@ -244,6 +298,35 @@ public final class MainActivity extends Activity {
                             "터치 서버 오류: " + error.getMessage(), Toast.LENGTH_LONG).show());
                 }
             }
+        }
+
+        // PC -> phone messages on the same socket (see docs/protocol.md, CFG1). Older PC
+        // bridges never send any, which is fine.
+        private void startConfigReader(Socket socket) {
+            Thread reader = new Thread(() -> {
+                try {
+                    java.io.DataInputStream input = new java.io.DataInputStream(socket.getInputStream());
+                    byte[] message = new byte[Frame.CONFIG_SIZE];
+                    while (running && !socket.isClosed()) {
+                        input.readFully(message);
+                        ByteBuffer buffer = ByteBuffer.wrap(message).order(ByteOrder.LITTLE_ENDIAN);
+                        if (buffer.getInt() != Frame.CONFIG_MAGIC) return; // unknown data: stop reading
+                        float start = clamp(buffer.getFloat());
+                        float end = clamp(buffer.getFloat());
+                        boolean flash = buffer.get() != 0;
+                        surface.setBand(start, end, flash);
+                    }
+                } catch (IOException ignored) {
+                    // Socket closed with the connection.
+                }
+            }, "S20ConfigReader");
+            reader.setDaemon(true);
+            reader.start();
+        }
+
+        private float clamp(float value) {
+            if (Float.isNaN(value)) return 0f;
+            return Math.max(0f, Math.min(1f, value));
         }
 
         void shutdown() {
@@ -335,6 +418,9 @@ public final class MainActivity extends Activity {
         static final byte CANCEL = 4;
         static final byte HEARTBEAT = 5;
         static final int MAGIC = 0x31505453;
+        // PC -> phone band settings: u32 magic "CFG1", f32 band start, f32 band end, u8 flash.
+        static final int CONFIG_MAGIC = 0x31474643;
+        static final int CONFIG_SIZE = 13;
 
         final byte type;
         final byte changedId;

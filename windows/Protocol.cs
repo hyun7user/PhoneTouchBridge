@@ -85,6 +85,28 @@ namespace PhoneTouchBridge
             };
         }
 
+        public const uint ConfigMagic = 0x31474643; // "CFG1", PC -> phone
+
+        // Tells the phone app where the ignored band is so it can briefly show it.
+        public static void WriteConfig(Stream stream, double bandStart, double bandEnd, bool flash)
+        {
+            byte[] message = new byte[13];
+            WriteUInt32(message, 0, ConfigMagic);
+            Array.Copy(BitConverter.GetBytes((float)bandStart), 0, message, 4, 4);
+            Array.Copy(BitConverter.GetBytes((float)bandEnd), 0, message, 8, 4);
+            message[12] = (byte)(flash ? 1 : 0);
+            stream.Write(message, 0, message.Length);
+            stream.Flush();
+        }
+
+        private static void WriteUInt32(byte[] data, int offset, uint value)
+        {
+            data[offset] = (byte)value;
+            data[offset + 1] = (byte)(value >> 8);
+            data[offset + 2] = (byte)(value >> 16);
+            data[offset + 3] = (byte)(value >> 24);
+        }
+
         private static byte[] ReadExactly(Stream stream, int count)
         {
             byte[] buffer = new byte[count];

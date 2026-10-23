@@ -130,6 +130,8 @@ namespace PhoneTouchBridge
         private readonly CheckBox bandEnabled = new CheckBox();
         private readonly NumericUpDown bandCenter = new NumericUpDown();
         private readonly NumericUpDown bandWidth = new NumericUpDown();
+        private readonly PhonePreview preview = new PhonePreview();
+        private int captureCountdown;
         private readonly Button resetButton = new Button();
         private readonly Label status = new Label();
         private readonly RadioButton usbMode = new RadioButton();
@@ -337,7 +339,25 @@ namespace PhoneTouchBridge
             bandRow.Controls.Add(Caption("폭 (%)"));
             SetUpPercent(bandWidth, 1, (decimal)MappingSettings.MaxBandWidth, 1m);
             bandRow.Controls.Add(bandWidth);
-            bandGroup.Controls.Add(bandRow);
+            FlowLayoutPanel bandColumn = new FlowLayoutPanel();
+            bandColumn.FlowDirection = FlowDirection.TopDown;
+            bandColumn.AutoSize = true;
+            bandColumn.Dock = DockStyle.Fill;
+            bandColumn.WrapContents = false;
+            bandColumn.Controls.Add(bandRow);
+            bandColumn.Controls.Add(Caption("폰 화면 미리보기 (에뮬레이터 화면을 폰 위치에 맞춰 표시)"));
+            preview.Size = new Size(400, 180);
+            preview.Margin = new Padding(3, 0, 3, 3);
+            preview.BandCenterDragged += delegate(double center)
+            {
+                bandCenter.Value = ToDecimal(center, bandCenter);
+            };
+            preview.BandWidthWheel += delegate(int step)
+            {
+                bandWidth.Value = Math.Max(bandWidth.Minimum, Math.Min(bandWidth.Maximum, bandWidth.Value + step));
+            };
+            bandColumn.Controls.Add(preview);
+            bandGroup.Controls.Add(bandColumn);
             root.Controls.Add(bandGroup);
 
             FlowLayoutPanel bottomRow = Row();
@@ -481,6 +501,9 @@ namespace PhoneTouchBridge
             m.BandCenter = (double)bandCenter.Value;
             m.BandWidth = (double)bandWidth.Value;
             bandCenter.Enabled = bandWidth.Enabled = bandEnabled.Checked;
+            // Preview keeps the phone's shape at the current (DPI-scaled) width.
+            int previewHeight = (int)Math.Round(preview.Width / Math.Max(1.0, m.PhoneAspect));
+            if (preview.Height != previewHeight) preview.Height = previewHeight;
             current = m;
 
             stored.Mapping = m.Clone();
@@ -558,6 +581,13 @@ namespace PhoneTouchBridge
             else
                 overlay.ShowArea(showOverlay.Checked ? map : null,
                     phoneConnected ? OverlayForm.Connected : OverlayForm.Disconnected);
+            preview.SetState(map, current, worker.LiveContacts);
+            // Refresh the emulator picture twice a second, only while this window is in use.
+            if (--captureCountdown <= 0 && Form.ActiveForm == this)
+            {
+                captureCountdown = 5;
+                preview.CaptureEmulator();
+            }
             UpdateStatus(map);
         }
 

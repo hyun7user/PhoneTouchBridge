@@ -40,6 +40,8 @@ namespace PhoneTouchBridge
     internal sealed class MapResult
     {
         public IntPtr TopLevel;
+        // Window whose client area is Base (render child or the top-level window).
+        public IntPtr Surface;
         // Area the emulator window offers (render child or client area), screen pixels.
         public Native.RECT Base;
         // Area that receives touches, screen pixels.
@@ -137,15 +139,9 @@ namespace PhoneTouchBridge
 
             double phoneAspect = settings.PhoneAspect;
             if (Double.IsNaN(phoneAspect) || phoneAspect <= 0) phoneAspect = 20.0 / 9.0;
-            if (settings.BandEnabled)
-            {
-                double bandWidth = Clamp(settings.BandWidth, 0, MappingSettings.MaxBandWidth) / 100.0;
-                double center = Clamp(settings.BandCenter, 0, 100) / 100.0;
-                result.BandStart = Math.Max(0, center - bandWidth / 2);
-                result.BandEnd = Math.Min(1, center + bandWidth / 2);
-                // The joined phone surface is narrower than the physical one.
-                phoneAspect *= 1 - (result.BandEnd - result.BandStart);
-            }
+            GetBand(settings, out result.BandStart, out result.BandEnd);
+            // The joined phone surface is narrower than the physical one.
+            phoneAspect *= 1 - (result.BandEnd - result.BandStart);
             double areaWidth = x1 - x0;
             double areaHeight = y1 - y0;
             double areaAspect = areaWidth / Math.Max(1.0, areaHeight);
@@ -186,6 +182,17 @@ namespace PhoneTouchBridge
             return result;
         }
 
+        // Ignored band on the raw phone surface, normalized; start == end when disabled.
+        public static void GetBand(MappingSettings settings, out double start, out double end)
+        {
+            start = end = 0;
+            if (!settings.BandEnabled) return;
+            double bandWidth = Clamp(settings.BandWidth, 0, MappingSettings.MaxBandWidth) / 100.0;
+            double center = Clamp(settings.BandCenter, 0, 100) / 100.0;
+            start = Math.Max(0, center - bandWidth / 2);
+            end = Math.Min(1, center + bandWidth / 2);
+        }
+
         private static double Clamp(double value, double min, double max)
         {
             if (Double.IsNaN(value)) return min;
@@ -217,9 +224,11 @@ namespace PhoneTouchBridge
             {
                 cachedTop = IntPtr.Zero;
                 if (surface == topLevel || !Native.TryGetClientScreenRect(topLevel, out baseRect)) return null;
+                surface = topLevel;
             }
             MapResult result = AreaLayout.Compute(baseRect, settings);
             result.TopLevel = topLevel;
+            result.Surface = surface;
             return result;
         }
 

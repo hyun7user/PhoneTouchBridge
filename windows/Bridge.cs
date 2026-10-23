@@ -147,7 +147,12 @@ namespace PhoneTouchBridge
         private volatile bool running = true;
         private volatile BridgeState state = BridgeState.WaitingForPhone;
         private volatile string lastError = "";
+        private volatile Contact[] liveContacts = new Contact[0];
+        private double sentBandStart = -1;
+        private double sentBandEnd = -1;
         private TcpClient client;
+
+        public Contact[] LiveContacts { get { return liveContacts; } }
 
         public BridgeWorker(int port, TargetSelection selection, Func<MappingSettings> settings)
         {
@@ -210,8 +215,11 @@ namespace PhoneTouchBridge
                                 {
                                     receivedFrame = true;
                                     state = BridgeState.Connected;
+                                    sentBandStart = sentBandEnd = -1;
                                     Console.WriteLine("Phone connected.");
                                 }
+                                SendBandIfChanged(stream);
+                                UpdateLiveContacts(frame);
                                 Process(frame, injector, filter, mapper);
                             }
                         }
@@ -232,8 +240,35 @@ namespace PhoneTouchBridge
             injector.CancelAll();
         }
 
+        // Frames arrive at least every 500 ms (idle heartbeat), so a band change reaches the
+        // phone within about half a second; the phone then shows the band briefly.
+        private void SendBandIfChanged(Stream stream)
+        {
+            double start, end;
+            AreaLayout.GetBand(settings(), out start, out end);
+            if (start == sentBandStart && end == sentBandEnd) return;
+            sentBandStart = start;
+            sentBandEnd = end;
+            Protocol.WriteConfig(stream, start, end, end > start);
+        }
+
+        // Raw phone positions of the fingers currently down, for the preview.
+        private void UpdateLiveContacts(TouchFrame frame)
+        {
+            if (frame.Type == FrameType.Cancel)
+            {
+                liveContacts = new Contact[0];
+                return;
+            }
+            List<Contact> down = new List<Contact>(frame.Contacts.Length);
+            for (int i = 0; i < frame.Contacts.Length; i++)
+                if (!(frame.Type == FrameType.Up && frame.Contacts[i].Id == frame.ChangedId)) down.Add(frame.Contacts[i]);
+            liveContacts = down.ToArray();
+        }
+
         private void Disconnected(TouchInjector injector, PhoneAreaFilter filter, string message)
         {
+            liveContacts = new Contact[0];
             injector.CancelAll();
             filter.Reset();
             state = BridgeState.WaitingForPhone;
