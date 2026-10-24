@@ -7,7 +7,12 @@ import android.graphics.Paint;
 import android.graphics.Rect;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
@@ -33,6 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public final class MainActivity extends Activity {
     private TouchServer server;
+    private Haptics haptics;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -43,6 +49,7 @@ public final class MainActivity extends Activity {
         TouchSurface surface = new TouchSurface(this, queue);
         setContentView(surface);
         enterImmersiveMode(getWindow());
+        haptics = new Haptics(this);
         server = new TouchServer(queue, surface);
         server.start();
         Toast.makeText(this, "PC 연결 대기 중 · 이 화면을 터치하면 PC로 전달됩니다", Toast.LENGTH_LONG).show();
@@ -51,7 +58,41 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (server != null) server.shutdown();
+        if (haptics != null) haptics.set(false);
         super.onDestroy();
+    }
+
+    // Vibrates while the PC says the emulator vibrates. "On" must be repeated within a second
+    // (the PC does so every 400 ms), otherwise vibration stops by itself.
+    private static final class Haptics {
+        private static final long SAFETY_MS = 1000;
+        private final Vibrator vibrator;
+        private final Handler handler = new Handler(Looper.getMainLooper());
+        private final Runnable safetyStop = () -> set(false);
+        private boolean on;
+
+        Haptics(Activity activity) {
+            Vibrator found;
+            if (Build.VERSION.SDK_INT >= 31) {
+                VibratorManager manager = activity.getSystemService(VibratorManager.class);
+                found = manager == null ? null : manager.getDefaultVibrator();
+            } else {
+                found = (Vibrator) activity.getSystemService(VIBRATOR_SERVICE);
+            }
+            vibrator = found != null && found.hasVibrator() ? found : null;
+        }
+
+        synchronized void set(boolean value) {
+            if (vibrator == null) return;
+            handler.removeCallbacks(safetyStop);
+            if (value) {
+                if (!on) vibrator.vibrate(VibrationEffect.createWaveform(new long[]{0, 1000}, 0));
+                handler.postDelayed(safetyStop, SAFETY_MS);
+            } else if (on) {
+                vibrator.cancel();
+            }
+            on = value;
+        }
     }
 
     @Override
@@ -306,18 +347,28 @@ public final class MainActivity extends Activity {
             Thread reader = new Thread(() -> {
                 try {
                     java.io.DataInputStream input = new java.io.DataInputStream(socket.getInputStream());
-                    byte[] message = new byte[Frame.CONFIG_SIZE];
+                    byte[] magicBytes = new byte[4];
+                    byte[] config = new byte[Frame.CONFIG_SIZE - 4];
                     while (running && !socket.isClosed()) {
-                        input.readFully(message);
-                        ByteBuffer buffer = ByteBuffer.wrap(message).order(ByteOrder.LITTLE_ENDIAN);
-                        if (buffer.getInt() != Frame.CONFIG_MAGIC) return; // unknown data: stop reading
-                        float start = clamp(buffer.getFloat());
-                        float end = clamp(buffer.getFloat());
-                        boolean flash = buffer.get() != 0;
-                        surface.setBand(start, end, flash);
+                        input.readFully(magicBytes);
+                        int magic = ByteBuffer.wrap(magicBytes).order(ByteOrder.LITTLE_ENDIAN).getInt();
+                        if (magic == Frame.CONFIG_MAGIC) {
+                            input.readFully(config);
+                            ByteBuffer buffer = ByteBuffer.wrap(config).order(ByteOrder.LITTLE_ENDIAN);
+                            float start = clamp(buffer.getFloat());
+                            float end = clamp(buffer.getFloat());
+                            boolean flash = buffer.get() != 0;
+                            surface.setBand(start, end, flash);
+                        } else if (magic == Frame.HAPTIC_MAGIC) {
+                            haptics.set(input.readUnsignedByte() != 0);
+                        } else {
+                            return; // unknown data: stop reading
+                        }
                     }
                 } catch (IOException ignored) {
                     // Socket closed with the connection.
+                } finally {
+                    haptics.set(false);
                 }
             }, "S20ConfigReader");
             reader.setDaemon(true);
@@ -421,6 +472,8 @@ public final class MainActivity extends Activity {
         // PC -> phone band settings: u32 magic "CFG1", f32 band start, f32 band end, u8 flash.
         static final int CONFIG_MAGIC = 0x31474643;
         static final int CONFIG_SIZE = 13;
+        // PC -> phone vibration: u32 magic "HAP1", u8 on (1) / off (0).
+        static final int HAPTIC_MAGIC = 0x31504148;
 
         final byte type;
         final byte changedId;

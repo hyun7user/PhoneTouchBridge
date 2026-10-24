@@ -20,6 +20,10 @@ namespace PhoneTouchBridge
         public string WirelessAddress;
         // "serial:sha256" of the phone app last installed, to skip reinstalling on every start.
         public string InstalledApk;
+        // Relay emulator vibration to the phone; off by default.
+        public bool HapticsEnabled;
+        // Emulator adb address (ip:port); empty finds it automatically.
+        public string EmulatorAdb;
     }
 
     // Plain key=value file in %APPDATA%\PhoneTouchBridge; unknown or broken values fall back to defaults.
@@ -72,6 +76,8 @@ namespace PhoneTouchBridge
             result.Mode = GetDouble(values, "connection", 0) == 1 ? ConnectionMode.Wireless : ConnectionMode.Usb;
             if (values.TryGetValue("wirelessAddress", out value) && value.Length > 0) result.WirelessAddress = value;
             if (values.TryGetValue("installedApk", out value) && value.Length > 0) result.InstalledApk = value;
+            result.HapticsEnabled = GetBool(values, "haptics", false);
+            if (values.TryGetValue("emulatorAdb", out value) && value.Length > 0) result.EmulatorAdb = value;
             return result;
         }
 
@@ -95,6 +101,8 @@ namespace PhoneTouchBridge
             Append(text, "connection", ((int)settings.Mode).ToString(Invariant));
             Append(text, "wirelessAddress", settings.WirelessAddress ?? "");
             Append(text, "installedApk", settings.InstalledApk ?? "");
+            Append(text, "haptics", settings.HapticsEnabled ? "1" : "0");
+            Append(text, "emulatorAdb", settings.EmulatorAdb ?? "");
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(FilePath));

@@ -99,6 +99,19 @@ namespace PhoneTouchBridge
             stream.Flush();
         }
 
+        public const uint HapticMagic = 0x31504148; // "HAP1", PC -> phone
+
+        // Starts or stops the phone's vibration. The phone stops by itself when "on" is not
+        // repeated within a second, so a stalled PC cannot leave it vibrating.
+        public static void WriteHaptic(Stream stream, bool on)
+        {
+            byte[] message = new byte[5];
+            WriteUInt32(message, 0, HapticMagic);
+            message[4] = (byte)(on ? 1 : 0);
+            stream.Write(message, 0, message.Length);
+            stream.Flush();
+        }
+
         private static void WriteUInt32(byte[] data, int offset, uint value)
         {
             data[offset] = (byte)value;

@@ -36,7 +36,7 @@ namespace PhoneTouchBridge
         private volatile ConnectionMode mode;
         private volatile string status = "준비 중";
         private volatile string phoneSerial;
-        private Adb adb;
+        private volatile Adb adb;
         private string forwardedSerial;
 
         // Raised on the connection thread when the phone's screen ratio is known.
@@ -55,6 +55,8 @@ namespace PhoneTouchBridge
         public string Status { get { return status; } }
         public string PhoneSerial { get { return phoneSerial; } }
         public ConnectionMode Mode { get { return mode; } }
+        // adb once it is found or downloaded; null before that.
+        public Adb AdbTool { get { return adb; } }
 
         private bool running
         {

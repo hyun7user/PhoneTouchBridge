@@ -139,6 +139,10 @@ namespace PhoneTouchBridge
         private readonly Button reconnectButton = new Button();
         private readonly Label phoneStatus = new Label();
         private readonly TextBox logBox = new TextBox();
+        private readonly CheckBox hapticsEnabled = new CheckBox();
+        private readonly TextBox emulatorAdb = new TextBox();
+        private readonly Label hapticsStatus = new Label();
+        private readonly HapticRelay haptics;
 
         private bool loading;
         private DateTime pickUntilUtc = DateTime.MinValue;
@@ -159,6 +163,11 @@ namespace PhoneTouchBridge
                 BeginInvoke((Action)delegate { OnAspectDetected(aspect); });
             };
             connection.SettingsChanged += delegate { BeginInvoke((Action)SaveSettings); };
+            haptics = new HapticRelay(delegate { return connection.AdbTool; },
+                delegate { return connection.PhoneSerial; },
+                delegate { return selection.ProcessName; },
+                delegate { return worker.State == BridgeState.Active; },
+                worker.SetVibration);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
             catch (ArgumentException) { }
 
@@ -189,6 +198,7 @@ namespace PhoneTouchBridge
             RefreshWindowList();
             worker.Start();
             connection.Start(stored.Mode);
+            if (stored.HapticsEnabled) haptics.Start(stored.EmulatorAdb);
             uiTimer.Start();
         }
 
@@ -196,6 +206,7 @@ namespace PhoneTouchBridge
         {
             uiTimer.Stop();
             SaveSettings();
+            haptics.Stop();
             worker.Stop();
             connection.Shutdown();
             overlay.Close();
@@ -360,6 +371,35 @@ namespace PhoneTouchBridge
             bandGroup.Controls.Add(bandColumn);
             root.Controls.Add(bandGroup);
 
+            GroupBox hapticsGroup = Group("진동 (에뮬레이터 → 폰)");
+            FlowLayoutPanel hapticsColumn = new FlowLayoutPanel();
+            hapticsColumn.FlowDirection = FlowDirection.TopDown;
+            hapticsColumn.AutoSize = true;
+            hapticsColumn.Dock = DockStyle.Fill;
+            hapticsColumn.WrapContents = false;
+            FlowLayoutPanel hapticsRow = Row();
+            hapticsEnabled.Text = "게임 진동을 폰으로 전달";
+            hapticsEnabled.AutoSize = true;
+            hapticsEnabled.Margin = new Padding(3, 6, 9, 3);
+            hapticsEnabled.CheckedChanged += delegate { OnHapticsChanged(); };
+            hapticsRow.Controls.Add(hapticsEnabled);
+            hapticsRow.Controls.Add(Caption("에뮬레이터 adb 주소 (비우면 자동)"));
+            emulatorAdb.Width = 130;
+            emulatorAdb.Margin = new Padding(3, 4, 3, 3);
+            emulatorAdb.Leave += delegate { OnHapticsChanged(); };
+            emulatorAdb.KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Enter) OnHapticsChanged();
+            };
+            hapticsRow.Controls.Add(emulatorAdb);
+            hapticsColumn.Controls.Add(hapticsRow);
+            hapticsStatus.AutoSize = true;
+            hapticsStatus.MaximumSize = new Size(600, 0);
+            hapticsStatus.Margin = new Padding(3, 2, 3, 3);
+            hapticsColumn.Controls.Add(hapticsStatus);
+            hapticsGroup.Controls.Add(hapticsColumn);
+            root.Controls.Add(hapticsGroup);
+
             FlowLayoutPanel bottomRow = Row();
             showOverlay.Text = "터치 영역 계속 표시 (범위 조절할 때)";
             showOverlay.AutoSize = true;
@@ -468,7 +508,23 @@ namespace PhoneTouchBridge
             showOverlay.Checked = stored.ShowOverlay;
             usbMode.Checked = stored.Mode == ConnectionMode.Usb;
             wirelessMode.Checked = stored.Mode == ConnectionMode.Wireless;
+            hapticsEnabled.Checked = stored.HapticsEnabled;
+            emulatorAdb.Text = stored.EmulatorAdb ?? "";
             loading = false;
+        }
+
+        // Off stops the relay thread and its adb shell entirely.
+        private void OnHapticsChanged()
+        {
+            if (loading) return;
+            string address = emulatorAdb.Text.Trim();
+            bool changed = hapticsEnabled.Checked != stored.HapticsEnabled || address != (stored.EmulatorAdb ?? "");
+            if (!changed) return;
+            stored.HapticsEnabled = hapticsEnabled.Checked;
+            stored.EmulatorAdb = address;
+            SaveSettings();
+            if (stored.HapticsEnabled) haptics.Start(address);
+            else haptics.Stop();
         }
 
         private static decimal ToDecimal(double value, NumericUpDown box)
@@ -611,6 +667,8 @@ namespace PhoneTouchBridge
             if (connection.PhoneSerial != null)
                 phoneText += state == BridgeState.WaitingForPhone ? " · 폰 앱 응답 대기 중" : " · 폰 앱 연결됨";
             if (phoneStatus.Text != phoneText) phoneStatus.Text = phoneText;
+            string hapticsText = stored.HapticsEnabled ? haptics.Status : "꺼짐 (감시하지 않아 자원을 쓰지 않음)";
+            if (hapticsStatus.Text != hapticsText) hapticsStatus.Text = hapticsText;
 
             string logLine;
             bool appended = false;

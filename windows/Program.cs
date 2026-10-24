@@ -205,7 +205,24 @@ namespace PhoneTouchBridge
             m = AreaLayout.Compute(window, band);
             Assert(Math.Abs(m.PhoneW - 1) < 1e-9 && Math.Abs(m.PhoneH - 1) < 1e-9, "band narrows the phone aspect");
 
-            Console.WriteLine("Self-test passed: ABI layouts, STP1 decode, area/ratio layout, phone band filter, ignored band.");
+            // Vibration detection from dumpsys output.
+            DateTime t0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            const string idle = "CurrentVibration: null\n  Vibrations:\n    10-24 01:00:00.000 | foo duration: 50ms\n";
+            const string running = "CurrentVibration:\n    Vibration:\n      status = running\n      createTime = 10-24 01:00:05.000\n";
+            const string added = idle + "    10-24 01:00:06.000 | foo duration: 200ms\n";
+            VibrationTracker tracker = new VibrationTracker();
+            Assert(!tracker.Update(idle, t0), "old history is not replayed");
+            Assert(tracker.Update(running, t0), "running vibration detected");
+            Assert(tracker.Update(added, t0), "new short vibration replayed");
+            Assert(tracker.Update(added, t0.AddMilliseconds(150)), "replay lasts its duration");
+            Assert(!tracker.Update(added, t0.AddMilliseconds(250)), "replay ends");
+            VibrationTracker legacy = new VibrationTracker();
+            Assert(!legacy.Update("  mCurrentVibration=null\n", t0), "legacy idle");
+            Assert(legacy.Update("  mCurrentVibration=Vibration{mStartTime=1}\n", t0), "legacy running");
+            Assert(legacy.Update("  mCurrentVibration=null\n    startTime: 1, effect: OneShot{mTiming=80}\n", t0.AddMilliseconds(10)),
+                "legacy new history entry replayed");
+
+            Console.WriteLine("Self-test passed: ABI layouts, STP1 decode, area/ratio layout, phone band filter, ignored band, vibration.");
         }
 
         private static void AssertPoint(Native.POINT p, int x, int y, string what)

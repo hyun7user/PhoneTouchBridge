@@ -157,8 +157,34 @@ namespace PhoneTouchBridge
         private double sentBandStart = -1;
         private double sentBandEnd = -1;
         private TcpClient client;
+        // Writes to the phone come from this thread (band) and the vibration relay.
+        private readonly object writeLock = new object();
+        private Stream writeStream;
+        private bool sentVibration;
+        private DateTime lastVibrationUtc;
 
         public LiveTouch[] LiveContacts { get { return liveContacts; } }
+
+        // Called by the vibration relay; repeats "on" so the phone's one-second safety stop
+        // does not cut a long vibration short.
+        public void SetVibration(bool on)
+        {
+            lock (writeLock)
+            {
+                if (writeStream == null)
+                {
+                    sentVibration = false;
+                    return;
+                }
+                DateTime now = DateTime.UtcNow;
+                if (on == sentVibration && !(on && (now - lastVibrationUtc).TotalMilliseconds >= 400)) return;
+                try { Protocol.WriteHaptic(writeStream, on); }
+                catch (IOException) { return; }
+                catch (ObjectDisposedException) { return; }
+                sentVibration = on;
+                lastVibrationUtc = now;
+            }
+        }
 
         public BridgeWorker(int port, TargetSelection selection, Func<MappingSettings> settings)
         {
@@ -222,6 +248,11 @@ namespace PhoneTouchBridge
                                     receivedFrame = true;
                                     state = BridgeState.Connected;
                                     sentBandStart = sentBandEnd = -1;
+                                    lock (writeLock)
+                                    {
+                                        writeStream = stream;
+                                        sentVibration = false;
+                                    }
                                     Console.WriteLine("Phone connected.");
                                 }
                                 SendBandIfChanged(stream);
@@ -239,7 +270,11 @@ namespace PhoneTouchBridge
                     lastError = DateTime.Now.ToString("HH:mm:ss") + " " + ex.Message;
                     Disconnected(injector, filter, "Bridge error, reconnecting: " + ex.Message);
                 }
-                finally { client = null; }
+                finally
+                {
+                    client = null;
+                    lock (writeLock) writeStream = null;
+                }
                 if (running) Thread.Sleep(500);
             }
             injector.CancelAll();
@@ -254,7 +289,7 @@ namespace PhoneTouchBridge
             if (start == sentBandStart && end == sentBandEnd) return;
             sentBandStart = start;
             sentBandEnd = end;
-            Protocol.WriteConfig(stream, start, end, end > start);
+            lock (writeLock) Protocol.WriteConfig(stream, start, end, end > start);
         }
 
         // Raw phone positions of the fingers currently down, for the preview, with the filter's
