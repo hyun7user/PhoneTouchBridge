@@ -1,14 +1,29 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
 
 namespace PhoneTouchBridge
 {
     // Turns STP1 frames into Windows touch injection. Must be used from a single thread.
     internal sealed class TouchInjector
     {
+        // While a finger moves the phone sends frames at its touch sampling rate (up to 240 Hz)
+        // and heartbeats every 8 ms. Injecting all of them floods Windows and the emulator, so
+        // position-only frames are injected at most this often. DOWN/UP are never delayed by it.
+        private const double MoveIntervalMs = 8;
+        private const double HeartbeatIntervalMs = 33;
+        // Emulators read touch state about once per display frame, so a tap shorter than that
+        // can vanish while another finger keeps updating. Hold the contact at least this long.
+        private const double MinTapMs = 40;
+
         private readonly int maxContacts;
         private readonly Dictionary<byte, ActiveContact> active = new Dictionary<byte, ActiveContact>();
         private readonly bool[] slots;
+        private readonly Stopwatch clock = Stopwatch.StartNew();
+        private double lastInjectMs = -1000;
+        // A position changed since the last injection.
+        private bool dirty;
 
         public TouchInjector(int maxContacts)
         {
@@ -36,6 +51,8 @@ namespace PhoneTouchBridge
                 return;
             }
 
+            FlushPendingUps(frame);
+
             // A repeated DOWN would make InjectTouchInput reject the whole frame, so reset
             // before reusing that id (e.g. after a system gesture desynchronized both sides).
             if (frame.Type == FrameType.Down && active.ContainsKey(frame.ChangedId))
@@ -43,6 +60,7 @@ namespace PhoneTouchBridge
 
             // Fingers already touching when the connection or focus came back: synthesize a
             // DOWN for contacts first observed in MOVE/HEARTBEAT.
+            bool synthesized = false;
             if (frame.Type == FrameType.Move || frame.Type == FrameType.Heartbeat)
             {
                 for (int i = 0; i < frame.Contacts.Length; i++)
@@ -50,9 +68,10 @@ namespace PhoneTouchBridge
                     Contact contact = frame.Contacts[i];
                     if (!active.ContainsKey(contact.Id))
                     {
-                        active.Add(contact.Id, new ActiveContact(AllocateSlot()));
+                        active.Add(contact.Id, new ActiveContact(AllocateSlot(), Now));
                         UpdatePositions(frame, map);
                         InjectFrame(contact.Id, Native.POINTER_FLAG_DOWN);
+                        synthesized = true;
                     }
                 }
             }
@@ -62,24 +81,65 @@ namespace PhoneTouchBridge
                 Contact source;
                 if (!frame.TryFind(frame.ChangedId, out source))
                     throw new System.IO.InvalidDataException("Changed pointer is missing from frame: " + frame.ChangedId);
-                active.Add(frame.ChangedId, new ActiveContact(AllocateSlot()));
+                active.Add(frame.ChangedId, new ActiveContact(AllocateSlot(), Now));
             }
 
             UpdatePositions(frame, map);
 
             if (frame.Type == FrameType.Up)
             {
+                ActiveContact ending;
+                if (!active.TryGetValue(frame.ChangedId, out ending)) return;
                 // Windows requires UP at the exact location of the previous UPDATE.
                 InjectFrame(255, Native.POINTER_FLAG_UPDATE);
-                InjectUp(frame.ChangedId);
+                if (Now - ending.DownMs < MinTapMs) ending.PendingUp = true;
+                else InjectUp(frame.ChangedId);
+                // With no finger left on the phone the next frame can be 500 ms away, so finish
+                // every held tap here (at most MinTapMs).
+                while (active.Count > 0 && !HasLiveContacts())
+                {
+                    Thread.Sleep(1);
+                    FlushPendingUps(null);
+                }
             }
             else if (frame.Type == FrameType.Down)
             {
                 InjectFrame(frame.ChangedId, Native.POINTER_FLAG_DOWN);
             }
-            else
+            else if (!synthesized)
             {
-                InjectFrame(255, Native.POINTER_FLAG_UPDATE);
+                double interval = dirty ? MoveIntervalMs : HeartbeatIntervalMs;
+                if (Now - lastInjectMs >= interval) InjectFrame(255, Native.POINTER_FLAG_UPDATE);
+            }
+        }
+
+        // After Windows rejected a frame: start a fresh injection context and put the fingers
+        // of that frame down again, so a press that arrived in the rejected frame is not lost.
+        public void Recover(TouchFrame frame, MapResult map)
+        {
+            CancelAll();
+            Initialize();
+            if (frame.Type == FrameType.Cancel) return;
+            for (int i = 0; i < frame.Contacts.Length; i++)
+            {
+                Contact contact = frame.Contacts[i];
+                if (frame.Type == FrameType.Up && contact.Id == frame.ChangedId) continue;
+                if (!active.ContainsKey(contact.Id))
+                    active.Add(contact.Id, new ActiveContact(AllocateSlot(), Now));
+            }
+            UpdatePositions(frame, map);
+            List<Native.POINTER_TOUCH_INFO> contacts = new List<Native.POINTER_TOUCH_INFO>();
+            foreach (ActiveContact value in active.Values)
+                if (value.HasPoint) contacts.Add(BuildInfo(value, Native.POINTER_FLAG_DOWN, false));
+            try
+            {
+                if (contacts.Count > 0) Inject(contacts.ToArray());
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                // Still rejected: the next MOVE/HEARTBEAT synthesizes the DOWNs again.
+                Forget();
+                throw;
             }
         }
 
@@ -101,15 +161,49 @@ namespace PhoneTouchBridge
             Array.Clear(slots, 0, slots.Length);
         }
 
+        private double Now
+        {
+            get { return clock.Elapsed.TotalMilliseconds; }
+        }
+
+        private bool HasLiveContacts()
+        {
+            foreach (ActiveContact value in active.Values)
+                if (!value.PendingUp) return true;
+            return false;
+        }
+
+        // Lifts held short taps once they lasted long enough, or right away when the phone
+        // reuses the pointer id (frame may be null).
+        private void FlushPendingUps(TouchFrame frame)
+        {
+            List<byte> due = null;
+            foreach (KeyValuePair<byte, ActiveContact> pair in active)
+            {
+                if (!pair.Value.PendingUp) continue;
+                Contact unused;
+                bool reused = frame != null && (frame.ChangedId == pair.Key || frame.TryFind(pair.Key, out unused));
+                if (reused || Now - pair.Value.DownMs >= MinTapMs)
+                {
+                    if (due == null) due = new List<byte>();
+                    due.Add(pair.Key);
+                }
+            }
+            if (due == null) return;
+            foreach (byte id in due) InjectUp(id);
+        }
+
         private void UpdatePositions(TouchFrame frame, MapResult map)
         {
             for (int i = 0; i < frame.Contacts.Length; i++)
             {
                 Contact contact = frame.Contacts[i];
                 ActiveContact value;
-                if (active.TryGetValue(contact.Id, out value))
+                if (active.TryGetValue(contact.Id, out value) && !value.PendingUp)
                 {
-                    value.Point = map.MapJoined(contact.X, contact.Y);
+                    Native.POINT point = map.MapJoined(contact.X, contact.Y);
+                    if (!value.HasPoint || point.X != value.Point.X || point.Y != value.Point.Y) dirty = true;
+                    value.Point = point;
                     value.Pressure = contact.Pressure;
                     value.HasPoint = true;
                 }
@@ -182,19 +276,24 @@ namespace PhoneTouchBridge
             return result;
         }
 
-        private static void Inject(Native.POINTER_TOUCH_INFO[] contacts)
+        private void Inject(Native.POINTER_TOUCH_INFO[] contacts)
         {
             if (!Native.InjectTouchInput((uint)contacts.Length, contacts))
                 throw Native.LastError("InjectTouchInput");
+            lastInjectMs = Now;
+            dirty = false;
         }
 
         private sealed class ActiveContact
         {
             public readonly int Slot;
+            public readonly double DownMs;
             public Native.POINT Point;
             public float Pressure;
             public bool HasPoint;
-            public ActiveContact(int slot) { Slot = slot; }
+            // Phone already lifted this finger; Windows gets the UP once MinTapMs has passed.
+            public bool PendingUp;
+            public ActiveContact(int slot, double downMs) { Slot = slot; DownMs = downMs; }
         }
     }
 }

@@ -348,13 +348,19 @@ namespace PhoneTouchBridge
             catch (System.ComponentModel.Win32Exception ex)
             {
                 // Windows occasionally rejects a frame; start over with a fresh injection
-                // context. Lifting every finger and touching again continues normally.
+                // context and put the fingers of this frame down again, so a press that came
+                // in the rejected frame still reaches the emulator.
                 lastError = DateTime.Now.ToString("HH:mm:ss") + " " + ex.Message + " (" + ex.NativeErrorCode + ")";
                 Console.WriteLine("Touch frame rejected: " + lastError);
-                injector.Forget();
-                filter.Reset();
-                try { injector.Initialize(); }
-                catch (System.ComponentModel.Win32Exception) { }
+                try
+                {
+                    injector.Recover(frame, map);
+                    Console.WriteLine("Touch restored after rejection.");
+                }
+                catch (System.ComponentModel.Win32Exception retry)
+                {
+                    Console.WriteLine("Touch restore failed (" + retry.NativeErrorCode + "); fingers resume on the next frame.");
+                }
             }
         }
     }
