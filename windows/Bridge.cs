@@ -156,7 +156,8 @@ namespace PhoneTouchBridge
         private volatile LiveTouch[] liveContacts = new LiveTouch[0];
         private double sentBandStart = -1;
         private double sentBandEnd = -1;
-        private TcpClient client;
+        private volatile TcpClient client;
+        public Func<bool> ForwardReady;
         // Writes to the phone come from this thread (band) and the vibration relay.
         private readonly object writeLock = new object();
         private Stream writeStream;
@@ -205,9 +206,14 @@ namespace PhoneTouchBridge
         public void Stop()
         {
             running = false;
+            Disconnect();
+            thread.Join(2000);
+        }
+
+        public void Disconnect()
+        {
             TcpClient current = client;
             if (current != null) current.Close();
-            thread.Join(2000);
         }
 
         private void Run()
@@ -227,6 +233,11 @@ namespace PhoneTouchBridge
             WindowMapper mapper = new WindowMapper();
             while (running)
             {
+                if (ForwardReady != null && !ForwardReady())
+                {
+                    Thread.Sleep(100);
+                    continue;
+                }
                 // adb accepts the local connection even before the phone app listens, so the
                 // phone only counts as connected once a frame (or idle heartbeat) arrives.
                 bool receivedFrame = false;
@@ -235,14 +246,23 @@ namespace PhoneTouchBridge
                     using (TcpClient tcp = new TcpClient())
                     {
                         client = tcp;
+                        if (!running || (ForwardReady != null && !ForwardReady())) continue;
                         tcp.NoDelay = true;
                         tcp.Connect("127.0.0.1", port);
                         using (NetworkStream stream = tcp.GetStream())
                         {
                             stream.ReadTimeout = 2000;
+                            stream.WriteTimeout = 1000;
+                            Protocol reader = new Protocol();
                             while (running)
                             {
-                                TouchFrame frame = Protocol.ReadFrame(stream);
+                                int wait = injector.PendingWaitMicros();
+                                if (wait >= 0 && (wait == 0 || !tcp.Client.Poll(wait, SelectMode.SelectRead)))
+                                {
+                                    injector.FlushPendingUps(null);
+                                    continue;
+                                }
+                                TouchFrame frame = reader.ReadFrame(stream);
                                 if (!receivedFrame)
                                 {
                                     receivedFrame = true;
@@ -301,14 +321,18 @@ namespace PhoneTouchBridge
                 liveContacts = new LiveTouch[0];
                 return;
             }
-            List<LiveTouch> down = new List<LiveTouch>(frame.Contacts.Length);
+            int count = frame.Contacts.Length;
+            Contact ending;
+            if (frame.Type == FrameType.Up && frame.TryFind(frame.ChangedId, out ending)) count--;
+            LiveTouch[] down = new LiveTouch[count];
+            int index = 0;
             for (int i = 0; i < frame.Contacts.Length; i++)
             {
                 Contact c = frame.Contacts[i];
                 if (frame.Type == FrameType.Up && c.Id == frame.ChangedId) continue;
-                down.Add(new LiveTouch { Contact = c, Ignored = filter == null || filter.IsIgnored(c.Id) });
+                down[index++] = new LiveTouch { Contact = c, Ignored = filter == null || filter.IsIgnored(c.Id) };
             }
-            liveContacts = down.ToArray();
+            liveContacts = down;
         }
 
         private void Disconnected(TouchInjector injector, PhoneAreaFilter filter, string message)

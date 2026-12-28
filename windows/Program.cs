@@ -108,9 +108,19 @@ namespace PhoneTouchBridge
             WriteSingle(packet, 24, 0.25f);
             WriteSingle(packet, 28, 0.75f);
             WriteSingle(packet, 32, 0.5f);
-            TouchFrame frame = Protocol.ReadFrame(new MemoryStream(packet));
+            Protocol reader = new Protocol();
+            TouchFrame frame = reader.ReadFrame(new MemoryStream(packet));
             Assert(frame.Type == FrameType.Down && frame.ChangedId == 7 && frame.Sequence == 42, "Header decode failed.");
             Assert(frame.Contacts.Length == 1 && Math.Abs(frame.Contacts[0].X - 0.25f) < 0.0001f, "Contact decode failed.");
+
+            WriteSingle(packet, 24, 0.5f);
+            TouchFrame next = reader.ReadFrame(new MemoryStream(packet));
+            Assert(next.Contacts[0].X == 0.5f && frame.Contacts[0].X == 0.25f, "Frame storage reused.");
+            WriteSingle(packet, 24, Single.NaN);
+            try { reader.ReadFrame(new MemoryStream(packet)); Assert(false, "Accepted NaN."); }
+            catch (InvalidDataException) { }
+            try { reader.ReadFrame(new MemoryStream(packet, 0, 35)); Assert(false, "Accepted truncated packet."); }
+            catch (EndOfStreamException) { }
 
             Native.RECT window = new Native.RECT(100, 200, 1100, 700); // 1000 x 500, ratio 2.0
 
@@ -118,6 +128,12 @@ namespace PhoneTouchBridge
             MapResult m = AreaLayout.Compute(window, stretch);
             AssertPoint(m.Map(0.5f, 0.5f), 600, 450, "stretch center");
             AssertPoint(m.Map(0f, 0f), 100, 200, "stretch corner");
+
+            TestTapTiming(m);
+            const string forwards = "other tcp:9999 tcp:27183\r\nphone tcp:27184 tcp:27183\r\n";
+            Assert(ConnectionManager.MatchesForward(forwards, "phone", "tcp:27184"), "Missing own forward.");
+            Assert(!ConnectionManager.MatchesForward(forwards, "other", "tcp:27184"), "Wrong device.");
+            Assert(!ConnectionManager.MatchesForward("phone tcp:27184 tcp:1", "phone", "tcp:27184"), "Wrong endpoint.");
 
             MappingSettings margins = new MappingSettings();
             margins.MarginLeft = 10; margins.MarginTop = 20; margins.MarginRight = 10; margins.MarginBottom = 0;
@@ -222,7 +238,38 @@ namespace PhoneTouchBridge
             Assert(legacy.Update("  mCurrentVibration=null\n    startTime: 1, effect: OneShot{mTiming=80}\n", t0.AddMilliseconds(10)),
                 "legacy new history entry replayed");
 
-            Console.WriteLine("Self-test passed: ABI layouts, STP1 decode, area/ratio layout, phone band filter, ignored band, vibration.");
+            Console.WriteLine("Self-test passed: ABI layouts, STP1 validation, tap timing, area/ratio layout, phone band filter, ignored band, vibration.");
+        }
+
+        private static void TestTapTiming(MapResult map)
+        {
+            double time = 0;
+            int ups = 0;
+            TouchInjector injector = new TouchInjector(10, delegate { return time; },
+                delegate(uint count, Native.POINTER_TOUCH_INFO[] batch)
+                {
+                    for (int i = 0; i < count; i++)
+                        if ((batch[i].pointerInfo.pointerFlags & Native.POINTER_FLAG_UP) != 0) ups++;
+                    return true;
+                });
+            Contact a = new Contact(1, 0.2f, 0.4f, 1);
+            Contact b = new Contact(2, 0.8f, 0.4f, 1);
+            injector.Apply(TouchFrame.Create(FrameType.Down, 1, a), map);
+            time = 5;
+            injector.Apply(TouchFrame.Create(FrameType.Up, 1, a), map);
+            Assert(injector.PendingWaitMicros() == 35000 && ups == 0, "Short tap deadline.");
+            time = 10;
+            injector.Apply(TouchFrame.Create(FrameType.Down, 2, b), map);
+            Assert(injector.ActiveCount == 2, "Second tap blocked.");
+            time = 40;
+            injector.FlushPendingUps(null);
+            Assert(ups == 1 && injector.ActiveCount == 1, "Wrong pending release.");
+            injector.Apply(TouchFrame.Create(FrameType.Up, 2, b), map);
+            time = 41;
+            injector.Apply(TouchFrame.Create(FrameType.Down, 2, b), map);
+            Assert(ups == 2 && injector.ActiveCount == 1 && injector.PendingWaitMicros() == -1, "Pointer reuse.");
+            injector.CancelAll();
+            Assert(ups == 3 && injector.ActiveCount == 0, "Cancel left a contact.");
         }
 
         private static void AssertPoint(Native.POINT p, int x, int y, string what)

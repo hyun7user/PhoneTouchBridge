@@ -28,6 +28,7 @@ namespace PhoneTouchBridge
         private readonly int localPort;
         private readonly Func<bool> askDownloadAdb;
         private readonly StoredSettings stored;
+        private readonly object session = new object();
         private readonly object sync = new object();
         // Each Start() begins a new generation; older threads notice and exit on their own, so
         // switching modes never blocks the UI waiting for a slow adb call.
@@ -65,10 +66,10 @@ namespace PhoneTouchBridge
 
         public void Start(ConnectionMode newMode)
         {
-            mode = newMode;
-            phoneSerial = null;
             int next = generation + 1;
             generation = next;
+            mode = newMode;
+            phoneSerial = null;
             Thread thread = new Thread(Run);
             thread.IsBackground = true;
             thread.Name = "PhoneConnection";
@@ -85,19 +86,33 @@ namespace PhoneTouchBridge
         private void Run(object startGeneration)
         {
             threadGeneration = (int)startGeneration;
+            // Only one generation may change ADB state. Never wait for this lock on the UI.
+            lock (session)
+            {
+                if (!running) return;
+                phoneSerial = null;
+                RemoveForward();
+                RunSession();
+            }
+        }
+
+        private void RunSession()
+        {
             while (running)
             {
                 try
                 {
                     if (adb == null) adb = PrepareAdb();
-                    if (adb == null) return;
+                    if (!running || adb == null) return;
                     string serial = mode == ConnectionMode.Wireless ? ConnectWireless() : FindUsbPhone();
                     if (serial == null)
                     {
                         Sleep(2000);
                         continue;
                     }
+                    if (!running) return;
                     SetUpPhone(serial);
+                    if (!running) return;
                     phoneSerial = serial;
                     SetStatus("폰 연결됨: " + serial);
                     while (running && adb.Run(5000, "-s", serial, "get-state").Output.Trim() == "device")
@@ -111,6 +126,8 @@ namespace PhoneTouchBridge
                 }
                 catch (Exception ex)
                 {
+                    if (!running) return;
+                    RemoveForward();
                     phoneSerial = null;
                     SetStatus("오류: " + ex.Message + " (잠시 후 다시 시도)");
                     Sleep(3000);
@@ -185,23 +202,32 @@ namespace PhoneTouchBridge
             }
             string target = match.Groups[1].Value + ":" + WirelessPort.ToString(CultureInfo.InvariantCulture);
             SetStatus("무선 ADB 켜는 중 (" + target + ")…");
-            adb.Run(15000, "-s", usb, "tcpip", WirelessPort.ToString(CultureInfo.InvariantCulture));
-            Sleep(3000);
-            if (stored.WirelessAddress != target)
+            if (!running) return null;
+            AdbResult enable = adb.Run(15000, "-s", usb, "tcpip", WirelessPort.ToString(CultureInfo.InvariantCulture));
+            if (!enable.Ok) throw new InvalidOperationException("무선 ADB 시작 실패: " + enable.Output);
+            for (int attempt = 0; running && attempt < 4; attempt++)
             {
-                stored.WirelessAddress = target;
-                RaiseSettingsChanged();
+                Sleep(200 << attempt);
+                if (!running) return null;
+                if (!TryConnect(target, 2000)) continue;
+                if (!running) return null;
+                if (stored.WirelessAddress != target)
+                {
+                    stored.WirelessAddress = target;
+                    RaiseSettingsChanged();
+                }
+                return target;
             }
-            if (TryConnect(target)) return target;
             SetStatus("무선 연결 실패: " + target + " — 같은 Wi-Fi인지 확인하세요.");
             return null;
         }
 
-        private bool TryConnect(string address)
+        private bool TryConnect(string address, int timeout = 4000)
         {
             SetStatus("무선 연결 중: " + address);
-            adb.Run(15000, "connect", address);
-            return adb.Run(5000, "-s", address, "get-state").Output.Trim() == "device";
+            if (!adb.Run(timeout, "connect", address).Ok || !running) return false;
+            AdbResult state = adb.Run(2000, "-s", address, "get-state");
+            return state.Ok && state.Output.Trim() == "device";
         }
 
         private void SetUpPhone(string serial)
@@ -211,6 +237,7 @@ namespace PhoneTouchBridge
             bool installed = stored.InstalledApk == serial + ":" + apkHash;
             if (!installed) Install(serial, apk, apkHash);
 
+            if (!running) return;
             AdbResult start = adb.Run(15000, "-s", serial, "shell", "am start -n " + Activity);
             if (!start.Ok || start.Output.IndexOf("Error", StringComparison.OrdinalIgnoreCase) >= 0)
             {
@@ -222,11 +249,14 @@ namespace PhoneTouchBridge
             }
 
             string port = "tcp:" + localPort.ToString(CultureInfo.InvariantCulture);
-            adb.Run(5000, "-s", serial, "forward", "--remove", port);
-            AdbResult forward = adb.Run(10000, "-s", serial, "forward", port,
+            if (!running) return;
+            AdbResult forward = adb.Run(10000, "-s", serial, "forward", "--no-rebind", port,
                 "tcp:" + RemotePort.ToString(CultureInfo.InvariantCulture));
-            if (!forward.Ok) throw new InvalidOperationException("포트 연결 실패: " + forward.Output);
+            // After an unclean exit reuse only this exact device and endpoint.
+            if (!forward.Ok && !HasForward(serial, port))
+                throw new InvalidOperationException("포트 연결 실패: " + forward.Output);
             lock (sync) forwardedSerial = serial;
+            if (!running) { RemoveForward(); return; }
 
             double aspect = ReadAspect(serial);
             if (aspect > 0)
@@ -238,6 +268,7 @@ namespace PhoneTouchBridge
 
         private void Install(string serial, byte[] apk, string apkHash)
         {
+            if (!running) throw new OperationCanceledException();
             SetStatus("폰에 터치 앱 설치 중…");
             string file = Path.Combine(Path.GetTempPath(), "PhoneTouchSurface-" + apkHash.Substring(0, 12) + ".apk");
             File.WriteAllBytes(file, apk);
@@ -282,6 +313,23 @@ namespace PhoneTouchBridge
             }
         }
 
+        internal static bool MatchesForward(string listing, string serial, string port)
+        {
+            foreach (string line in listing.Split('\n'))
+            {
+                string[] fields = line.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                if (fields.Length == 3 && fields[0] == serial && fields[1] == port &&
+                    fields[2] == "tcp:" + RemotePort.ToString(CultureInfo.InvariantCulture)) return true;
+            }
+            return false;
+        }
+
+        private bool HasForward(string serial, string port)
+        {
+            AdbResult list = adb.Run(2000, "forward", "--list");
+            return list.Ok && MatchesForward(list.Output, serial, port);
+        }
+
         private void RemoveForward()
         {
             string serial;
@@ -291,7 +339,11 @@ namespace PhoneTouchBridge
                 forwardedSerial = null;
             }
             if (serial == null || adb == null) return;
-            try { adb.Run(3000, "-s", serial, "forward", "--remove", "tcp:" + localPort.ToString(CultureInfo.InvariantCulture)); }
+            string port = "tcp:" + localPort.ToString(CultureInfo.InvariantCulture);
+            try
+            {
+                if (HasForward(serial, port)) adb.Run(3000, "-s", serial, "forward", "--remove", port);
+            }
             catch (Exception) { }
         }
 

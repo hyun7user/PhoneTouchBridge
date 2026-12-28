@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Threading;
 
 namespace PhoneTouchBridge
 {
@@ -18,18 +17,34 @@ namespace PhoneTouchBridge
         private const double MinTapMs = 40;
 
         private readonly int maxContacts;
+        private readonly Native.POINTER_TOUCH_INFO[] injectionBuffer;
         private readonly Dictionary<byte, ActiveContact> active = new Dictionary<byte, ActiveContact>();
         private readonly bool[] slots;
-        private readonly Stopwatch clock = Stopwatch.StartNew();
+        private readonly Func<double> nowMs;
+        private readonly Func<uint, Native.POINTER_TOUCH_INFO[], bool> send;
         private double lastInjectMs = -1000;
         // A position changed since the last injection.
         private bool dirty;
 
         public TouchInjector(int maxContacts)
+            : this(maxContacts, null, Native.InjectTouchInput)
         {
-            this.maxContacts = maxContacts;
-            slots = new bool[maxContacts + 1];
             Initialize();
+        }
+
+        internal TouchInjector(int maxContacts, Func<double> clock,
+            Func<uint, Native.POINTER_TOUCH_INFO[], bool> send)
+        {
+            this.send = send;
+            if (clock == null)
+            {
+                Stopwatch timer = Stopwatch.StartNew();
+                clock = delegate { return timer.Elapsed.TotalMilliseconds; };
+            }
+            nowMs = clock;
+            this.maxContacts = maxContacts;
+            injectionBuffer = new Native.POINTER_TOUCH_INFO[maxContacts];
+            slots = new bool[maxContacts + 1];
         }
 
         public int ActiveCount
@@ -94,13 +109,6 @@ namespace PhoneTouchBridge
                 InjectFrame(255, Native.POINTER_FLAG_UPDATE);
                 if (Now - ending.DownMs < MinTapMs) ending.PendingUp = true;
                 else InjectUp(frame.ChangedId);
-                // With no finger left on the phone the next frame can be 500 ms away, so finish
-                // every held tap here (at most MinTapMs).
-                while (active.Count > 0 && !HasLiveContacts())
-                {
-                    Thread.Sleep(1);
-                    FlushPendingUps(null);
-                }
             }
             else if (frame.Type == FrameType.Down)
             {
@@ -128,12 +136,12 @@ namespace PhoneTouchBridge
                     active.Add(contact.Id, new ActiveContact(AllocateSlot(), Now));
             }
             UpdatePositions(frame, map);
-            List<Native.POINTER_TOUCH_INFO> contacts = new List<Native.POINTER_TOUCH_INFO>();
+            int count = 0;
             foreach (ActiveContact value in active.Values)
-                if (value.HasPoint) contacts.Add(BuildInfo(value, Native.POINTER_FLAG_DOWN, false));
+                if (value.HasPoint) injectionBuffer[count++] = BuildInfo(value, Native.POINTER_FLAG_DOWN, false);
             try
             {
-                if (contacts.Count > 0) Inject(contacts.ToArray());
+                if (count > 0) Inject(count);
             }
             catch (System.ComponentModel.Win32Exception)
             {
@@ -146,10 +154,10 @@ namespace PhoneTouchBridge
         public void CancelAll()
         {
             if (active.Count == 0) return;
-            List<Native.POINTER_TOUCH_INFO> contacts = new List<Native.POINTER_TOUCH_INFO>();
+            int count = 0;
             foreach (ActiveContact value in active.Values)
-                contacts.Add(BuildInfo(value, Native.POINTER_FLAG_UP, true));
-            try { Inject(contacts.ToArray()); }
+                injectionBuffer[count++] = BuildInfo(value, Native.POINTER_FLAG_UP, true);
+            try { Inject(count); }
             catch { }
             Forget();
         }
@@ -163,19 +171,22 @@ namespace PhoneTouchBridge
 
         private double Now
         {
-            get { return clock.Elapsed.TotalMilliseconds; }
+            get { return nowMs(); }
         }
 
-        private bool HasLiveContacts()
+        // Wait on the socket only until the earliest held tap is due.
+        public int PendingWaitMicros()
         {
-            foreach (ActiveContact value in active.Values)
-                if (!value.PendingUp) return true;
-            return false;
+            double remaining = Double.PositiveInfinity;
+            foreach (ActiveContact contact in active.Values)
+                if (contact.PendingUp) remaining = Math.Min(remaining, contact.DownMs + MinTapMs);
+            if (Double.IsPositiveInfinity(remaining)) return -1;
+            return (int)Math.Ceiling(Math.Max(0, remaining - Now) * 1000);
         }
 
         // Lifts held short taps once they lasted long enough, or right away when the phone
         // reuses the pointer id (frame may be null).
-        private void FlushPendingUps(TouchFrame frame)
+        public void FlushPendingUps(TouchFrame frame)
         {
             List<byte> due = null;
             foreach (KeyValuePair<byte, ActiveContact> pair in active)
@@ -225,28 +236,21 @@ namespace PhoneTouchBridge
 
         private void InjectFrame(byte changedId, uint changedFlag)
         {
-            List<Native.POINTER_TOUCH_INFO> contacts = new List<Native.POINTER_TOUCH_INFO>();
+            int count = 0;
             foreach (KeyValuePair<byte, ActiveContact> pair in active)
             {
                 if (!pair.Value.HasPoint) continue;
                 uint state = pair.Key == changedId ? changedFlag : Native.POINTER_FLAG_UPDATE;
-                contacts.Add(BuildInfo(pair.Value, state, false));
+                injectionBuffer[count++] = BuildInfo(pair.Value, state, false);
             }
-            if (contacts.Count > 0) Inject(contacts.ToArray());
+            if (count > 0) Inject(count);
         }
 
         private void InjectUp(byte id)
         {
             ActiveContact ending;
             if (!active.TryGetValue(id, out ending)) return;
-            List<Native.POINTER_TOUCH_INFO> contacts = new List<Native.POINTER_TOUCH_INFO>();
-            foreach (KeyValuePair<byte, ActiveContact> pair in active)
-            {
-                if (!pair.Value.HasPoint) continue;
-                uint state = pair.Key == id ? Native.POINTER_FLAG_UP : Native.POINTER_FLAG_UPDATE;
-                contacts.Add(BuildInfo(pair.Value, state, false));
-            }
-            if (contacts.Count > 0) Inject(contacts.ToArray());
+            InjectFrame(id, Native.POINTER_FLAG_UP);
             active.Remove(id);
             slots[ending.Slot] = false;
         }
@@ -276,9 +280,9 @@ namespace PhoneTouchBridge
             return result;
         }
 
-        private void Inject(Native.POINTER_TOUCH_INFO[] contacts)
+        private void Inject(int count)
         {
-            if (!Native.InjectTouchInput((uint)contacts.Length, contacts))
+            if (!send((uint)count, injectionBuffer))
                 throw Native.LastError("InjectTouchInput");
             lastInjectMs = Now;
             dirty = false;

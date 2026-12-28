@@ -53,27 +53,40 @@ namespace PhoneTouchBridge
     }
 
     // STP1 wire protocol, see docs/protocol.md.
-    internal static class Protocol
+    internal sealed class Protocol
     {
         public const uint Magic = 0x31505453;
         public const int MaxContacts = 10;
 
-        public static TouchFrame ReadFrame(Stream stream)
+        private readonly byte[] header = new byte[20];
+        private readonly byte[] body = new byte[MaxContacts * 16];
+
+        private static bool Normalized(float value)
         {
-            byte[] header = ReadExactly(stream, 20);
+            return value >= 0 && value <= 1;
+        }
+
+        public TouchFrame ReadFrame(Stream stream)
+        {
+            ReadExactly(stream, header, 20);
             if (ReadUInt32(header, 0) != Magic) throw new InvalidDataException("Invalid STP1 magic.");
             if (header[4] != 1) throw new InvalidDataException("Unsupported protocol version: " + header[4]);
             if (header[5] < FrameType.Down || header[5] > FrameType.Heartbeat)
                 throw new InvalidDataException("Unknown event type: " + header[5]);
             int count = header[7];
             if (count > MaxContacts) throw new InvalidDataException("Contact count exceeds maximum: " + count);
-            byte[] body = ReadExactly(stream, count * 16);
+            ReadExactly(stream, body, count * 16);
             Contact[] contacts = new Contact[count];
             for (int i = 0; i < count; i++)
             {
                 int offset = i * 16;
                 contacts[i] = new Contact(body[offset], ReadSingle(body, offset + 4),
                     ReadSingle(body, offset + 8), ReadSingle(body, offset + 12));
+                Contact c = contacts[i];
+                if (!Normalized(c.X) || !Normalized(c.Y) || !Normalized(c.Pressure))
+                    throw new InvalidDataException("Invalid contact value.");
+                for (int j = 0; j < i; j++)
+                    if (contacts[j].Id == c.Id) throw new InvalidDataException("Duplicate pointer id.");
             }
             return new TouchFrame
             {
@@ -120,9 +133,8 @@ namespace PhoneTouchBridge
             data[offset + 3] = (byte)(value >> 24);
         }
 
-        private static byte[] ReadExactly(Stream stream, int count)
+        private static void ReadExactly(Stream stream, byte[] buffer, int count)
         {
-            byte[] buffer = new byte[count];
             int offset = 0;
             while (offset < count)
             {
@@ -130,7 +142,6 @@ namespace PhoneTouchBridge
                 if (read == 0) throw new EndOfStreamException("Remote endpoint closed the connection.");
                 offset += read;
             }
-            return buffer;
         }
 
         private static uint ReadUInt32(byte[] data, int offset)

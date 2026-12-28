@@ -220,6 +220,7 @@ namespace PhoneTouchBridge
     {
         private IntPtr cachedTop;
         private IntPtr cachedSurface;
+        private int lastSearch;
 
         public MapResult Compute(IntPtr topLevel, MappingSettings settings)
         {
@@ -227,8 +228,10 @@ namespace PhoneTouchBridge
             IntPtr surface = topLevel;
             if (settings.AutoRenderArea)
             {
-                if (cachedTop != topLevel || cachedSurface == topLevel || !Native.IsWindow(cachedSurface))
+                if (cachedTop != topLevel || !Native.IsWindow(cachedSurface) ||
+                    (cachedSurface == topLevel && unchecked((uint)(Environment.TickCount - lastSearch)) >= 250))
                 {
+                    lastSearch = Environment.TickCount;
                     cachedTop = topLevel;
                     cachedSurface = FindRenderSurface(topLevel);
                 }

@@ -158,6 +158,7 @@ namespace PhoneTouchBridge
             selection.Restore(stored.TargetProcess, stored.TargetTitle);
             worker = new BridgeWorker(port, selection, delegate { return current; });
             connection = new ConnectionManager(port, stored, AskDownloadAdb);
+            worker.ForwardReady = delegate { return connection.PhoneSerial != null; };
             connection.AspectDetected += delegate(double aspect)
             {
                 BeginInvoke((Action)delegate { OnAspectDetected(aspect); });
@@ -242,6 +243,7 @@ namespace PhoneTouchBridge
             stored.Mode = mode;
             SaveSettings();
             connection.Start(mode);
+            worker.Disconnect();
         }
 
         private void BuildLayout()
@@ -270,7 +272,7 @@ namespace PhoneTouchBridge
             modeRow.Controls.Add(wirelessMode);
             reconnectButton.Text = "다시 연결";
             reconnectButton.AutoSize = true;
-            reconnectButton.Click += delegate { connection.Start(connection.Mode); };
+            reconnectButton.Click += delegate { connection.Start(connection.Mode); worker.Disconnect(); };
             modeRow.Controls.Add(reconnectButton);
             phoneColumn.Controls.Add(modeRow);
             phoneStatus.AutoSize = true;
